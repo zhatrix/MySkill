@@ -1382,17 +1382,17 @@ codev_repo_copy() {
 # 未登记的 agent 标签不校验（库不认识它的参数），由调用方自负。
 codev_readonly_argv_check() {
   local agent="$1"; shift
-  local a prev="" req="" have=0 tools="" tools_seen=0 sub="" afile="" afiles=0 dis=","
+  local a prev="" req="" have=0 tools="" tools_seen=0 sub="" afile="" afiles=0 dis="," tools_n=0 dis_n=0
   for a in "$@"; do
     case "$a" in
       --yolo|-y|--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--auto|--dangerously-skip-permissions=*|--always-approve)
         echo "放行类参数 $a"; return 1 ;;
     esac
     case "$prev:$a" in
-      --approval-mode:yolo|--approval-mode:auto_edit|--permission-mode:danger-full-access|--permission-mode:workspace-write|--permission-mode:bypassPermissions|--permission-mode:bypass_permissions|--permission-mode:acceptEdits|-s:workspace-write|-s:danger-full-access|--sandbox:workspace-write|--sandbox:danger-full-access)
+      --approval-mode:yolo|--approval-mode:auto_edit|--permission-mode:danger-full-access|--permission-mode:workspace-write|--permission-mode:bypassPermissions|--permission-mode:bypass_permissions|--permission-mode:acceptEdits|--permission-mode:auto|--permission-mode:dontAsk|-s:workspace-write|-s:danger-full-access|--sandbox:workspace-write|--sandbox:danger-full-access)
         echo "放行类参数 $prev $a"; return 1 ;;
     esac
-    case "$a" in --approval-mode=yolo|--approval-mode=auto_edit|--permission-mode=danger-full-access|--permission-mode=workspace-write|--sandbox=workspace-write|--sandbox=danger-full-access)
+    case "$a" in --approval-mode=yolo|--approval-mode=auto_edit|--permission-mode=danger-full-access|--permission-mode=workspace-write|--permission-mode=bypassPermissions|--permission-mode=bypass_permissions|--permission-mode=acceptEdits|--permission-mode=auto|--permission-mode=dontAsk|--sandbox=workspace-write|--sandbox=danger-full-access)
       echo "放行类参数 $a"; return 1 ;;
     esac
     case "$agent" in
@@ -1403,11 +1403,19 @@ codev_readonly_argv_check() {
       gemini)   case "$prev:$a" in --approval-mode:plan) have=1;; esac; [ "$a" = --approval-mode=plan ] && have=1 ;;
       reasonix) case "$prev:$a" in --permission-mode:read-only) have=1;; esac; [ "$a" = --permission-mode=read-only ] && have=1 ;;
       opencode) case "$prev:$a" in --agent:plan) have=1;; esac; [ "$a" = --agent=plan ] && have=1 ;;
-      pi|codebuddy|qoderclicn|grok)
-        case "$prev" in --tools|-t) tools_seen=1; tools="$tools,$a";; esac
-        [ "$agent" = grok ] && case "$prev" in --disallowed-tools) dis="$dis,$a,";; esac
-        # grok 的 --agent/--agents 可带自己的工具集，绕过 --tools 白名单
-        [ "$agent" = grok ] && case "$a" in --agent|--agents|--agent=*|--agents=*) echo "grok 不接受 ${a}（agent 定义可自带工具集）"; return 1;; esac ;;
+      pi|codebuddy|qoderclicn)
+        case "$prev" in --tools|-t) tools_seen=1; tools="$tools,$a";; esac ;;
+      grok)
+        # 空格与 = 两种形式都认（1.0.44 实测 --tools=… 有效）；同一选项重复出现 clap 直接报错退出，守卫先拒
+        case "$prev" in --tools) tools_seen=1; tools="$tools,$a"; tools_n=$((tools_n + 1));; --disallowed-tools) dis="$dis,$a,"; dis_n=$((dis_n + 1));; esac
+        case "$a" in --tools=*) tools_seen=1; tools="$tools,${a#--tools=}"; tools_n=$((tools_n + 1));; --disallowed-tools=*) dis="$dis,${a#--disallowed-tools=},"; dis_n=$((dis_n + 1));; esac
+        case "$a" in
+          # agent 定义可自带工具集，绕过 --tools 白名单
+          --agent|--agents|--agent=*|--agents=*) echo "grok 不接受 ${a}（agent 定义可自带工具集）"; return 1 ;;
+          # 换工作目录 / 建 worktree / 续会话并还原代码快照：都能把 CLI 带出沙盒或让 CLI 自己写仓库（实测 --cwd 直接读到指定目录）
+          --cwd|--cwd=*|-w|--worktree|--worktree=*|--worktree-ref|--worktree-ref=*|--ref|--ref=*|--restore-code|-r|--resume|--resume=*|-c|--continue|--fork-session)
+            echo "grok 不接受 ${a}（会离开沙盒 cwd 或由 CLI 自己写仓库）"; return 1 ;;
+        esac ;;
       kimi)
         case "$prev" in --agent-file) afiles=$((afiles + 1)); afile="$a";; esac
         case "$a" in --agent-file=*) afiles=$((afiles + 1)); afile="${a#--agent-file=}";; esac
@@ -1436,13 +1444,18 @@ codev_readonly_argv_check() {
         case "$dis" in *,use_tool,*) ;; *) echo "grok 缺 --disallowed-tools search_tool,use_tool（否则经 use_tool 可调 MCP 工具）"; return 1;; esac
         case "$dis" in *,search_tool,*) ;; *) echo "grok 缺 --disallowed-tools search_tool,use_tool（否则经 use_tool 可调 MCP 工具）"; return 1;; esac
       fi
-      # 下面的 for 在 bash 里会对 * ? [ 做文件名展开（cwd 恰有名为 Read 的文件就会被放行），含通配符直接拒收
-      case "$tools" in *[*?[]*) echo "$agent 的 --tools 含通配符"; return 1;; esac
-      for t in $(printf '%s' "$tools" | tr ', ' '\n\n'); do
-        case "$ok" in *" $t "*) ;; *) echo "$agent 的 --tools 含非只读工具 ${t}（只允许${ok% }）"; return 1;; esac
-      done ;;
+      if [ "$agent" = grok ] && { [ "$tools_n" -gt 1 ] || [ "$dis_n" -gt 1 ]; }; then
+        echo "grok 的 --tools / --disallowed-tools 只能各出现一次（clap：cannot be used multiple times）"; return 1
+      fi
+      # `*` 语义上就是"全部工具"；逐项核对放进 set -f 子 shell：不关 glob 时 bash 会把 * ? [..] @(..) 展开成 cwd 里的文件名
+      case "$tools" in *\**) echo "$agent 的 --tools 含 *（即全部工具）"; return 1;; esac
+      ( set -f; for t in $(printf '%s' "$tools" | tr ', ' '\n\n'); do
+          case "$ok" in *" $t "*) ;; *) echo "$agent 的 --tools 含非只读工具 ${t}（只允许${ok% }）"; exit 1;; esac
+        done ) || return 1 ;;
     kimi)
       [ "$afiles" = 1 ] || { echo "kimi 须恰好一个 --agent-file（用 codev_kimi_agent_file 生成；-p 不能与 --plan 同用，默认档案有 Bash/Write/Edit）"; return 1; }
+      # CLI 是 cd 进沙盒后才启动的：相对路径在这里核对的与 kimi 实际加载的不是同一个文件
+      case "$afile" in /*) ;; *) echo "kimi 的 --agent-file 须是绝对路径（沙盒 cwd 下相对路径指向别的文件）：$afile"; return 1;; esac
       codev_kimi_agent_file_ok "$afile" || return 1 ;;
   esac
   return 0
@@ -1456,24 +1469,39 @@ codev_kimi_agent_file() {
   [ -n "$CODEV_DIR" ] && [ -d "$CODEV_DIR" ] || { echo "⚠️ CODEV_DIR 未设置" >&2; return 1; }
   ( umask 077; printf '%s\n' --- 'name: codev-readonly' 'description: codev read-only reviewer' 'tools: Read, Glob, Grep' --- \
     'You are a read-only reviewer running non-interactively. You can only read and search files; never try to modify anything.' \
-    'Follow the user prompt exactly and answer in its language.' > "$f" ) || { echo "⚠️ 写 kimi 只读档案失败" >&2; return 1; }
+    'Follow the user prompt exactly and answer in its language.' > "$f" && chmod 600 "$f" ) || { echo "⚠️ 写 kimi 只读档案失败" >&2; return 1; }
+  # 文件已存在时 > 只截断不改 mode，所以 umask 之外还要 chmod
   printf '%s\n' "$f"
 }
 
-# codev_kimi_agent_file_ok <path> — 守卫用：档案必须可读，frontmatter 里恰好一行单行形式的 `tools:`，
-# 值非空、不是 *、每项都在 Read/Glob/Grep 内。没有 tools / tools: * 都等于全部工具；YAML 列表写法不解析，按不合规处理。
+# codev_kimi_agent_file_ok <path> — 守卫用：档案必须可读，frontmatter 里恰好一行 `tools:`，值要在【这一行内完整】：
+# 单行 `a, b` / `[a, b]` / `"a, b"`，每项都在 Read/Glob/Grep 内。没有 tools / tools: * 都等于全部工具。
+# 这里不是 YAML 解析器，只保证"认得的形式一定安全、认不得的一律拒收"：2.1.1 实测 kimi 用真 YAML 解析，
+# `tools: Read,` + 缩进的 `Bash`、`tools: [Read,` + 列 0 的 `Bash]`、`tools: "Read,` + `Bash"` 都会折成 Read,Bash——
+# 所以 frontmatter 里任何缩进行、值以 , 结尾、[ 未闭合、引号未闭合、块标量 > | 全部拒收。
 codev_kimi_agent_file_ok() {
-  local f="$1" fm n v t
+  local f="$1" fm n v
   [ -r "$f" ] || { echo "kimi 的 --agent-file 不可读：$f"; return 1; }
   fm=$(awk 'NR==1{ if ($0!="---") exit; next } $0=="---"{ exit } { print }' "$f")
+  if printf '%s\n' "$fm" | grep -q '^[[:space:]]'; then echo "kimi 档案 frontmatter 含缩进续行（多行 YAML 值不解析，可能续出 Bash）"; return 1; fi
   n=$(printf '%s\n' "$fm" | grep -c '^tools:')
   [ "$n" = 1 ] || { echo "kimi 档案须恰好一行 tools:（现有 ${n} 行；缺省即全部工具）"; return 1; }
-  v=$(printf '%s\n' "$fm" | sed -n 's/^tools:[[:space:]]*//p' | tr -d "\"'[]")
-  [ -n "$(printf '%s' "$v" | tr -d ', ')" ] || { echo "kimi 档案的 tools 为空（单行形式才认）"; return 1; }
-  case "$v" in *[*?]*) echo "kimi 档案的 tools 含通配符（* 即全部工具）"; return 1;; esac
-  for t in $(printf '%s' "$v" | tr ', ' '\n\n'); do
-    case " Read Glob Grep " in *" $t "*) ;; *) echo "kimi 档案的 tools 含非只读工具 ${t}（只允许 Read Glob Grep）"; return 1;; esac
-  done
+  v=$(printf '%s\n' "$fm" | sed -n 's/^tools:[[:space:]]*//p' | sed 's/[[:space:]]*$//')
+  case "$v" in
+    '') echo "kimi 档案的 tools 为空（单行形式才认）"; return 1 ;;
+    *,) echo "kimi 档案的 tools 以 , 结尾（可能续到下一行）"; return 1 ;;
+    \[*\]) v=${v#\[}; v=${v%\]} ;;
+    \[*) echo "kimi 档案的 tools 的 [ 未在本行闭合"; return 1 ;;
+    \"*\") [ ${#v} -ge 2 ] || { echo "kimi 档案的 tools 引号未闭合"; return 1; }; v=${v#\"}; v=${v%\"} ;;
+    \'*\') [ ${#v} -ge 2 ] || { echo "kimi 档案的 tools 引号未闭合"; return 1; }; v=${v#\'}; v=${v%\'} ;;
+    \"*|\'*) echo "kimi 档案的 tools 引号未在本行闭合"; return 1 ;;
+  esac
+  case "$v" in *\**) echo "kimi 档案的 tools 含 *（即全部工具）"; return 1;; esac
+  case "$v" in *[\"\'\[\]]*) echo "kimi 档案的 tools 含未解析的引号/括号"; return 1;; esac
+  [ -n "$(printf '%s' "$v" | tr -d ', ')" ] || { echo "kimi 档案的 tools 为空"; return 1; }
+  ( set -f; for t in $(printf '%s' "$v" | tr ', ' '\n\n'); do
+      case " Read Glob Grep " in *" $t "*) ;; *) echo "kimi 档案的 tools 含非只读工具 ${t}（只允许 Read Glob Grep）"; exit 1;; esac
+    done ) || return 1
   return 0
 }
 

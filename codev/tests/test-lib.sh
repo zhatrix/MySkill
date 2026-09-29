@@ -1241,7 +1241,17 @@ ro_ok gemini gemini -p "评审里提到 --yolo 与 -y 与 danger-full-access 的
 ro_ok fakeagent true
 # grok（1.0.44 实测）：--tools 白名单 + 禁 use_tool/search_tool（否则经 use_tool 可调 MCP 工具）
 ro_ok grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool
-ro_ok grok grok -p PROMPT --tools "read_file, grep" --disallowed-tools use_tool --disallowed-tools search_tool
+ro_ok grok grok -p PROMPT --tools=read_file,list_dir,grep --disallowed-tools=search_tool,use_tool --reasoning-effort high
+# 同一选项重复：clap 报 cannot be used multiple times（1.0.44 实测），守卫先拒
+ro_bad grok grok -p PROMPT --tools "read_file, grep" --disallowed-tools use_tool --disallowed-tools search_tool
+ro_bad grok grok -p PROMPT --tools read_file --tools grep --disallowed-tools search_tool,use_tool
+# 离开沙盒 cwd / CLI 自己写仓库的参数（实测 --cwd 直接读到指定目录）
+ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --cwd /tmp
+ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --worktree
+ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --resume abc --restore-code
+ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --continue
+ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --permission-mode auto
+ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --permission-mode=dontAsk
 ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep
 ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool
 ro_bad grok grok -p PROMPT --permission-mode plan
@@ -1256,6 +1266,10 @@ KF=$(codev_kimi_agent_file); [ -f "$KF" ] && [ "$(stat -f %Lp "$KF" 2>/dev/null 
 ro_ok kimi kimi -p PROMPT --agent-file "$KF"
 ro_ok kimi kimi -p PROMPT "--agent-file=$KF" -m kimi-for-coding/k3
 ro_bad kimi kimi -p PROMPT
+# 相对路径：CLI 是 cd 进沙盒后启动的，核对的与加载的不是同一个文件
+( cd "$CODEV_DIR" && codev_readonly_argv_check kimi kimi -p PROMPT --agent-file ./codev-kimi-readonly.md >/dev/null ) && bad "kimi 相对路径 --agent-file 被放行" || ok "拒绝：kimi 相对路径 --agent-file"
+# 已存在的 0644 档案重写后仍是 0600
+chmod 644 "$KF"; KF2=$(codev_kimi_agent_file); [ "$(stat -f %Lp "$KF2" 2>/dev/null || stat -c %a "$KF2")" = 600 ] && ok "重写已存在档案后仍 0600" || bad "重写后档案权限不是 0600"
 ro_bad kimi kimi -p PROMPT --agent-file "$KF" --agent-file "$KF"
 ro_bad kimi kimi -p PROMPT --agent-file "$KF" --auto
 ro_bad kimi kimi -p PROMPT --agent-file "$KF" -y
@@ -1270,11 +1284,22 @@ printf '%s\n' --- 'name: x' 'description: x' 'tools:' '  - Read' --- body > "$KB
 printf '%s\n' --- 'name: x' 'description: x' 'tools: Read' 'tools: Bash' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
 printf '%s\n' --- 'name: x' 'description: x' --- 'tools: Read' > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
 printf '%s\n' --- 'name: x' 'description: x' 'tools: [Read, Grep]' --- body > "$KB"; ro_ok kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: "Read, Grep"' --- body > "$KB"; ro_ok kimi kimi -p PROMPT --agent-file "$KB"
+# 多行 YAML 值：kimi 2.1.1 用真 YAML 解析，这三种都会折成 Read,Bash（实测），守卫必须拒
+printf '%s\n' --- 'name: x' 'description: x' 'tools: Read,' '  Bash' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: [Read,' 'Bash]' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: "Read,' 'Bash"' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: >' '  Read' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: [Read] Bash' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: Read' 'description2: y' '  cont' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
 # 通配符不能靠 bash 文件名展开蒙混过关（cwd 里放一个叫 Read 的文件）
 GW=$(mktemp -d -t codevgw.XXXXXX); : > "$GW/Read"
 printf '%s\n' --- 'name: x' 'description: x' 'tools: *' --- body > "$KB"
 r=$(cd "$GW" && codev_readonly_argv_check kimi kimi -p PROMPT --agent-file "$KB" >/dev/null && echo PASS); [ -z "$r" ] && ok "kimi tools: * 在含 Read 文件的 cwd 下仍拒绝" || bad "kimi tools: * 被文件名展开放行"
 r=$(cd "$GW" && codev_readonly_argv_check codebuddy codebuddy --tools '*' -p PROMPT >/dev/null && echo PASS); [ -z "$r" ] && ok "--tools * 在含 Read 文件的 cwd 下仍拒绝" || bad "--tools * 被文件名展开放行"
+# extglob / 字符类：逐项核对跑在 set -f 子 shell 里，不再依赖调用方的 glob 选项
+r=$(cd "$GW" && { shopt -s extglob 2>/dev/null; setopt KSH_GLOB 2>/dev/null; codev_readonly_argv_check codebuddy codebuddy --tools '@(Read)' -p PROMPT >/dev/null && echo PASS; }); [ -z "$r" ] && ok "--tools @(Read) 在 extglob 下仍拒绝" || bad "--tools @(Read) 被 extglob 展开放行"
+r=$(cd "$GW" && codev_readonly_argv_check codebuddy codebuddy --tools '[R]ead' -p PROMPT >/dev/null && echo PASS); [ -z "$r" ] && ok "--tools [R]ead 仍拒绝" || bad "--tools [R]ead 被展开放行"
 rm -rf "$GW"
 rm -f "$KB"
 # 集成：不合规时不启动、不写账本、不留输出

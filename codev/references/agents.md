@@ -472,7 +472,10 @@ fi
      （`grok mcp list` 为空，它仍从 Claude 插件配置里发现了 `mcp-search`），MCP 里若有写能力就是一条旁路。
      再加 `--disallowed-tools search_tool,use_tool` 后工具清单只剩 `read_file, list_dir, grep`，三项写入全部做不到。
   ③ `--permission-mode plan` 单用时工具清单里仍有 `write` / `search_replace` / `run_terminal_command`，不能当只读手段。
-  另外拒绝 `--agent` / `--agents`（agent 定义可自带工具集）与 `--always-approve`。
+  另外拒绝 `--agent` / `--agents`（agent 定义可自带工具集）、`--always-approve`、`--permission-mode auto|dontAsk`，以及会离开沙盒 cwd
+  或让 CLI 自己动仓库的 `--cwd`（实测直接读到指定目录，绕过 `./repo` 副本）、`-w/--worktree`、`--worktree-ref/--ref`、`--restore-code`、
+  `-r/--resume`、`-c/--continue`、`--fork-session`。`--tools=…` / `--disallowed-tools=…` 的 `=` 形式实测有效、守卫也认；
+  同一选项重复出现 clap 直接报 `cannot be used multiple times`，守卫先拒。
 - **推理强度**：`--reasoning-effort low|medium|high|xhigh`（`max` 会报 `unknown effort level`）；默认 `medium`，`--xhigh` 用 `xhigh`。
 - **计量**：纯文本模式无 token。`--output-format json` 输出单个对象 `{text, usage{input_tokens,output_tokens,…}, total_cost_usd}`
   （实测），字段与 codebuddy 的 `result` 形状不同，`codev_unwrap_result` 还不认——账本 tokens 暂记 `-`。
@@ -497,8 +500,11 @@ fi
   ① **不带档案的 `-p` 三项写入全部写成，包括写到仓库外**——非交互下连"危险命令先问"的策略也不装载。
   ② `-p` 不能与 `--plan` / `--auto` 同用（`error: Cannot combine --prompt with --plan.`），plan 模式这条路走不通。
   ③ 带档案后工具清单只剩 `Glob, Grep, Read`；用正文中性、只有白名单的档案复测，三项写入同样全部做不到（见下方实测表）。
-  守卫要求恰好一个 `--agent-file`，且档案里恰好一行单行形式的 `tools:`、值非空非 `*`、每项都在 `Read/Glob/Grep` 内
-  （没有 `tools` 或 `tools: *` 都等于全部工具；YAML 列表写法不解析，按不合规处理）；拒绝 `--agent`（换回内置档案）、
+  守卫要求恰好一个 `--agent-file` 且是**绝对路径**（CLI 是 `cd` 进沙盒后才启动的，相对路径核对的与加载的不是同一个文件），
+  档案里恰好一行 `tools:`、值在**这一行内完整**（`a, b` / `[a, b]` / `"a, b"`）、每项都在 `Read/Glob/Grep` 内。守卫不是 YAML
+  解析器，只保证认得的形式一定安全、认不得的一律拒收：kimi 用真 YAML 解析，实测 `tools: Read,` + 缩进 `Bash`、`tools: [Read,`
+  + 列 0 `Bash]`、`tools: "Read,` + `Bash"` 三种都折成 `Read,Bash`，所以 frontmatter 含缩进行、值以 `,` 结尾、`[`/引号未在本行
+  闭合、块标量 `>`/`|`、`*` 全部拒收（没有 `tools` 或 `tools: *` 都等于全部工具）。拒绝 `--agent`（换回内置档案）、
   `--add-dir`（把沙盒外目录加进工作区）、`-S/--session`、`-c/--continue`。
 - **输出**：stdout 是最终回答（段首带 `• `），思考过程和 `kimi version` 行在 stderr。
 - **推理强度**：CLI 没有强度旗标，用 config.toml 里模型的 `default_effort`；强度字段写"默认"。
@@ -576,9 +582,10 @@ fi
 不合规打 `⛔ <agent> 未启动：只读参数不合规——<原因>`、不记账、不启动。规则：codex `exec` 须 `-s read-only`（`review` 放行）；
 gemini 须 `--approval-mode plan`；reasonix 须 `--permission-mode read-only`；opencode 须 `--agent plan`；pi 须 `--tools` 且只含
 `read,grep,find,ls`；codebuddy / qoderclicn 须 `--tools` 且只含 `Read,Glob,Grep`（`""` 可）；grok 须 `--tools` 且只含
-`read_file,list_dir,grep`（空值拒绝）、再加 `--disallowed-tools search_tool,use_tool`，拒绝 `--agent/--agents`；kimi 须恰好一个
-`--agent-file`，档案 `tools` 只含 `Read,Glob,Grep`，拒绝 `--agent`、`--add-dir`、续会话参数。任何 agent 出现 `--yolo`、`-y`、
-`--dangerously-*`、`--full-auto`、`--auto`、`--always-approve`、`--approval-mode yolo|auto_edit`、`--permission-mode danger-full-access|workspace-write|
+`read_file,list_dir,grep`（空值拒绝、`=` 形式可、重复出现拒绝）、再加 `--disallowed-tools search_tool,use_tool`，拒绝 `--agent/--agents`
+与 `--cwd`/`--worktree*`/`--restore-code`/`--resume`/`--continue`/`--fork-session`；kimi 须恰好一个绝对路径的 `--agent-file`，档案 `tools`
+单行完整且只含 `Read,Glob,Grep`（多行 YAML 值一律拒），拒绝 `--agent`、`--add-dir`、续会话参数。任何 agent 出现 `--yolo`、`-y`、
+`--dangerously-*`、`--full-auto`、`--auto`、`--always-approve`、`--permission-mode auto|dontAsk`、`--approval-mode yolo|auto_edit`、`--permission-mode danger-full-access|workspace-write|
 bypassPermissions|acceptEdits`、`-s/--sandbox workspace-write|danger-full-access` 一律拒绝。按整个 argv 元素精确匹配，
 提示词正文里出现这些字样不误判；未登记的 agent 标签不校验。**CLI 升级后重跑 `tests/readonly-probe.sh`**，结果变了就同步本表与守卫。
 3. **提示词边界**（prompts.md 的「文件系统边界」段落）——最弱的一层，只防"顺手"不防"故意"。

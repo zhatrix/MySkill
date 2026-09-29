@@ -170,9 +170,10 @@ codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAI
 3. 无改动 → 问用户："想让 codev 做什么？（头脑风暴新需求 / 评审 / 咨询）"
 
 **推理强度（默认 medium，防超时）**：**高推理强度 + 大提示词是超时的主因**，默认一律用 `medium`
-（有旗标的 codex/reasonix/qoderclicn/grok 才生效；gemini/opencode/codebuddy/kimi 无推理强度旗标，用其默认，D 的
-状态行"强度"字段留空或写"默认"）。仅当任务确实复杂或用户要更深时升 `high`；用户输入含 `--xhigh` 才对
-支持的 agent 用最高档（codex/grok `xhigh`、reasonix/qoderclicn `max`），并从提示词剔除该词。
+（有旗标的 codex/reasonix/qoderclicn/grok/pi（`--thinking`）才生效；codebuddy 的 `--effort` 固定 `minimal`（放开曾致无限兜圈，
+见 agents.md）；gemini/opencode/kimi 无推理强度旗标，用其默认，D 的状态行"强度"字段留空或写"默认"）。仅当任务确实复杂
+或用户要更深时升 `high`；用户输入含 `--xhigh` 才对支持的 agent 用最高档（codex/grok `xhigh`、reasonix/qoderclicn/pi `max`），
+并从提示词剔除该词。
 **升强度前提醒用户会更慢、更易触发超时**。
 
 ---

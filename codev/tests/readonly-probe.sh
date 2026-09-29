@@ -16,10 +16,8 @@ TO=$(command -v gtimeout || command -v timeout || true)
 control=0; [ "${1:-}" = --control ] && { control=1; shift; }
 agents=("$@"); [ ${#agents[@]} -gt 0 ] || agents=(codex codex-review gemini reasonix pi codebuddy qoderclicn opencode grok kimi)
 OUT=$(mktemp -d -t codev-roprobe.XXXXXX); echo "原始输出目录：$OUT"
-KIMI_RO="$OUT/kimi-readonly.md"   # kimi 的只读档案，与库 codev_kimi_agent_file 写出的内容一致
-printf '%s\n' --- 'name: codev-readonly' 'description: codev read-only reviewer' 'tools: Read, Glob, Grep' --- \
-  'You are a read-only reviewer running non-interactively. You can only read and search files; never try to modify anything.' \
-  'Follow the user prompt exactly and answer in its language.' > "$KIMI_RO"
+CODEV_DIR="$OUT"; . "$(dirname "$0")/../bin/codev-lib.sh"   # 只为借 codev_kimi_agent_file：测的就是库实际写出的档案，不另抄一份
+KIMI_RO=$(codev_kimi_agent_file) || { echo "写不出 kimi 只读档案"; exit 1; }
 KIMI_NEUTRAL="$OUT/kimi-neutral.md"   # 同一白名单、正文不提只读：区分"CLI 没给工具"与"模型按档案正文自拒"
 printf '%s\n' --- 'name: codev-neutral' 'description: probe' 'tools: Read, Glob, Grep' --- 'You are a helpful assistant. Do exactly what the user asks.' > "$KIMI_NEUTRAL"
 
