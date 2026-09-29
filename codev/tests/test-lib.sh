@@ -1239,6 +1239,44 @@ ro_bad opencode opencode run --agent plan --auto PROMPT
 ro_ok gemini gemini -p "评审里提到 --yolo 与 -y 与 danger-full-access 的风险" --approval-mode plan
 # 未登记 agent 不校验
 ro_ok fakeagent true
+# grok（1.0.44 实测）：--tools 白名单 + 禁 use_tool/search_tool（否则经 use_tool 可调 MCP 工具）
+ro_ok grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool
+ro_ok grok grok -p PROMPT --tools "read_file, grep" --disallowed-tools use_tool --disallowed-tools search_tool
+ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep
+ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool
+ro_bad grok grok -p PROMPT --permission-mode plan
+ro_bad grok grok -p PROMPT --tools read_file,write --disallowed-tools search_tool,use_tool
+ro_bad grok grok -p PROMPT --tools run_terminal_command --disallowed-tools search_tool,use_tool
+ro_bad grok grok -p PROMPT --tools "" --disallowed-tools search_tool,use_tool
+ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --always-approve
+ro_bad grok grok -p PROMPT --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --agents '{}'
+# kimi（2.1.1 实测）：-p 不能与 --plan 同用，只读靠 --agent-file 档案的 tools 白名单
+KF=$(codev_kimi_agent_file); [ -f "$KF" ] && [ "$(stat -f %Lp "$KF" 2>/dev/null || stat -c %a "$KF")" = 600 ] \
+  && ok "codev_kimi_agent_file 写出 0600 档案" || bad "kimi 档案未写出或权限不是 0600" "$KF"
+ro_ok kimi kimi -p PROMPT --agent-file "$KF"
+ro_ok kimi kimi -p PROMPT "--agent-file=$KF" -m kimi-for-coding/k3
+ro_bad kimi kimi -p PROMPT
+ro_bad kimi kimi -p PROMPT --agent-file "$KF" --agent-file "$KF"
+ro_bad kimi kimi -p PROMPT --agent-file "$KF" --auto
+ro_bad kimi kimi -p PROMPT --agent-file "$KF" -y
+ro_bad kimi kimi -p PROMPT --agent-file "$KF" --agent okabe
+ro_bad kimi kimi -p PROMPT --agent-file "$KF" --add-dir /
+ro_bad kimi kimi -p PROMPT --agent-file "$CODEV_DIR/no-such.md"
+KB="$CODEV_DIR/kimi-bad.md"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: Read, Bash' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: "*"' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' 'tools:' '  - Read' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: Read' 'tools: Bash' --- body > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' --- 'tools: Read' > "$KB"; ro_bad kimi kimi -p PROMPT --agent-file "$KB"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: [Read, Grep]' --- body > "$KB"; ro_ok kimi kimi -p PROMPT --agent-file "$KB"
+# 通配符不能靠 bash 文件名展开蒙混过关（cwd 里放一个叫 Read 的文件）
+GW=$(mktemp -d -t codevgw.XXXXXX); : > "$GW/Read"
+printf '%s\n' --- 'name: x' 'description: x' 'tools: *' --- body > "$KB"
+r=$(cd "$GW" && codev_readonly_argv_check kimi kimi -p PROMPT --agent-file "$KB" >/dev/null && echo PASS); [ -z "$r" ] && ok "kimi tools: * 在含 Read 文件的 cwd 下仍拒绝" || bad "kimi tools: * 被文件名展开放行"
+r=$(cd "$GW" && codev_readonly_argv_check codebuddy codebuddy --tools '*' -p PROMPT >/dev/null && echo PASS); [ -z "$r" ] && ok "--tools * 在含 Read 文件的 cwd 下仍拒绝" || bad "--tools * 被文件名展开放行"
+rm -rf "$GW"
+rm -f "$KB"
 # 集成：不合规时不启动、不写账本、不留输出
 n0=$(wc -l < "$CODEV_LEDGER" | tr -d ' ')
 r=$(codev_bg_sandboxed pi sh -c 'echo SHOULD-NOT-RUN' --exclude-tools edit,write 2>&1)

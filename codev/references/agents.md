@@ -9,6 +9,8 @@
 - **qoderclicn / codebuddy**：各自账号交互登录。
 - **opencode**：`opencode auth` 配置 providers。
 - **pi**：`pi auth` 配 provider（本机用 `--provider deepseek`）。
+- **grok**（xAI）：`grok login`。
+- **kimi**（Moonshot，kimi-code 2.x）：`kimi login`；旧版 `kimi-cli` 不用。
 - **timeout**：macOS 无原生 `timeout`，`brew install coreutils` 装 `gtimeout`。
 
 ---
@@ -35,7 +37,7 @@
 | `codev_repo_master` | 把工作区（tracked + 未忽略的 untracked，含未提交改动，不含 `.git`，过滤密钥文件）铺成**母本** `$CODEV_DIR/codev-master-repo.<签名>`（签名 = 仓库根 + HEAD + 脏文件内容，见 `codev_master_path`），**每个签名只做一次**，同会话改了代码再评自动换新母本；建成后 `chmod -R a-w`。带 `mkdir` 原子锁（并发 fan-out 时只有一个铺、其余等待复用）+ `.partial` 原子改名（中途被杀不会留下半个仓库被误当"已铺好"）+ 陈旧锁回收（`kill -0` 判持锁进程是否存活，确认已死才回收；mtime 兜底阈值 `-mmin +2` 因 find 按整分钟截断，实际是 **≥3 分钟**）。 |
 | `codev_repo_copy <sbox>` | 从母本给该 agent clone 一份**独立**副本到 `<sbox>/repo` 并 `chmod -R a-w`。用 `cp -c`（APFS clonefile 写时复制：秒级、几乎不占额外磁盘，但各 agent 互不影响），不支持时退回 `cp -R`。非 git 仓库 / 超体积闸门 / 失败时返回 1，调用方自动退回空目录模式。 |
 | `codev_bg_native <agent> <cmd…>` | 原生只读 agent（codex/gemini）：同上但**不建沙盒**、在当前 cwd（仓库根）跑。启动前经 `codev_readonly_argv_check` 核对只读参数（codex `exec` 须 `-s read-only`、gemini 须 `--approval-mode plan`，放行类参数一律拒绝），不合规 `⛔ 未启动`。 |
-| `codev_readonly_argv_check <agent> <argv…>` | 两个调用入口共用的启动守卫，规则见文末「只读实测（2026-09-26）与启动守卫」。合规返回 0；不合规输出原因、返回 1。 |
+| `codev_readonly_argv_check <agent> <argv…>` | 两个调用入口共用的启动守卫，规则见文末「只读实测（2026-09-26；grok/kimi 2026-09-29）与启动守卫」。合规返回 0；不合规输出原因、返回 1。 |
 | `codev_report <agent> <rc> <errfile>` | 完成行，按 `codev_classify` 的七类翻牌：`✔ ok` / `⏭ timeout` / `⛔ quota`（额度/限流：429/402 与额度短语；**过载**：503/529、"overloaded"、"experiencing high demand"——过载词只对错误句式生效：stderr 错误行，或以 `API Error` / `ERROR:` / `Error:` 开头、整段只是"服务不可用"的短 stdout；讨论过载的正常短回复不误杀；附错误行原句含重置时间）/ `⛔ auth` / `⚠️ turns`（Max turns）/ `⚠️ empty`（exit 0 但零输出）/ `⚠️ error`。**两道守卫**：① `self`/`check`：没有本轮调用戳（发出前没 `codev_prepare_call self|check`，它清掉上一轮正文/err 并写戳，记账后戳被消费）→ 拒绝记账；`CODEV_TOKENS_<agent>` > 0 而正文与 err 文件都为空 → 判定漏落盘，不记账、返回 1，提示先 Write 正文（有报告）或把错误原句写进 err（以 529 等错误结束）再 report（09-11 至 09-25 六次有报告的 G2 被记成 empty 都是这一步漏了）；② 沙盒 agent 没有代码视野（副本没铺成：超闸门 / 非 git / 铺失败；或副本建成但 0 个文件）→ ✔ 后追加"没有代码视野（原因）"警告，账本备注记 `退化:无代码视野`（用户显式 `CODEV_SANDBOX_MODE=text` 不算退化；母本≠已扫描版本则根本不启动，见 `codev_bg_sandboxed`）。错误行抽取 `codev_err_lines <err> [agent]`：对 codex 只认行首不缩进的 `ERROR:`（ntms 归档里它的运行错误全是这个格式）与 `API Error` 行，其 stderr 里回显的源码、夹具一概不认；其它 agent 认 ERROR/错误 前缀行、`API Error` / `API Error:` / `[API Error: …]`、行首的 `{"error":…}` 单行 JSON、`4xx/5xx` 后接一个空格再接内容的状态行（`401 {…}`、`403 - …`、`429 (…)`；不认 `413:  const x` 这类行号回显）、`status: 4xx/5xx`、行尾的 `context canceled`、`Max turns (N) exceeded`。**不只看退出码**：qoderclicn 额度耗尽写在 stdout 且 exit 0、codex 用量上限在 1MB stderr 尾部、reasonix `context canceled` 都实测过被旧版判成 ✔/无提示。附用时（库计时）与 tokens（codex stderr / reasonix `--metrics`）。每次追加一行到跨会话账本。 |
 | `codev_classify <agent> <rc> <out> <err>` | 归类（见上）。误报防护：stdout 只在 <600 字节时才拿去匹配额度模式；短 stdout 若**本身是一句错误**（以 `API Error` / `[API Error` / `ERROR:` / `Error:` 开头，或整段只是"service/model is (currently) unavailable/overloaded"）才启用过载词，讨论过载的正常短回复不受影响；stderr 只看 `codev_err_lines` 抽出的错误行。 |
 | `codev_tokens <agent>` | 能取到才输出 `tokens N`：优先 `CODEV_TOKENS_<agent>`（self/check 的来源，只认纯数字）；codex 取 stderr "tokens used"；其它取完整 metrics JSON 的顶层 prompt+completion，两项均须为非负整数，用 Python 整数相加。缺项、坏 JSON 或坏类型输出空串，不把缺项当零、不取嵌套 provider 冒充总量。 |
@@ -53,6 +55,7 @@
 | `codev_ledger_append` / `codev_ledger_recent <agent>` | 跨会话账本 `CODEV_LEDGER`（默认 `~/.local/state/codev/ledger.tsv`；12 列：时间 会话 agent 模型 类别 rc 用时 提示词字节 输出字节 tokens 成本 备注，quota 的备注带重置时间；`codev_ledger_recent` 同时兼容升级前的旧 7 列布局 时间 agent 类别 rc 用时 提示词字节 输出字节）。`codev_probe` 用它给每个 agent 标"近期 3 次结果"——连续 `quota` 的别再推荐。 |
 | `codev_auth_codex` | codex 多信号鉴权（env 或 `~/.codex/auth.json`）→ `AUTH_OK`/`AUTH_FAILED`。**已被 `codev_probe` 调用**：codex 命中时其 OK 行附带该结论。 |
 | `codev_sbox_gc` | 清理残留：`codev-sbox.*` 超 **60 分钟且 `.codev-owner` 里的 pid 已死**（owner 活着不删，但**超 7 天不看 pid 一律删**——pid 会被复用；60 分钟只是老版本沙盒无标记时的兜底启发）、会话目录 `codev.*` 超 **24 小时且目录内 24 小时内无任何文件写入**（会话目录没有单一持有者 pid，按活动时间判活）。两类清理均按物理路径跳过本次会话及其父目录，兼容符号链接和尾斜杠；当前会话定位失败时跳过清理。**已被 `codev_probe` 调用**，Step 0 顺带清。 |
+| `codev_kimi_agent_file` | 写出 kimi 的只读档案 `$CODEV_DIR/codev-kimi-readonly.md`（frontmatter `tools: Read, Glob, Grep`，0600）并打印路径，给 `--agent-file` 用；守卫另由 `codev_kimi_agent_file_ok` 逐项核对档案里的 `tools`。 |
 | `codev_probe` | Step 0 探测：先 `codev_sbox_gc` 回收残留沙盒，再列 OK/MISS agent（codex 附鉴权）+ `self`（本 agent 的 fresh-subagent，总是可用）+ timeout 状态。 |
 
 要传环境变量给库函数：`codev_bg_native gemini env VAR=val gemini …`（`env` 作为命令的一部分传入）。
@@ -84,13 +87,13 @@ PROMPT="$CODEV_DIR/codev-prompt-<agent>.txt"   # 放会话目录；用 cat > "$P
 失败/空输出判定综合 **exit code + stdout + stderr** 三者（`codev_report` 已据此翻牌）；若 stdout 为空但
 stderr 含有效正文（非鉴权/报错），也逐字呈现并标注"来源 stderr"。
 
-非原生只读 agent（reasonix / qoderclicn / opencode / codebuddy / pi）的只读保障按运行位置三选一：
+非原生只读 agent（reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi）的只读保障按运行位置三选一：
 - **(a) 默认 & 首选：隔离沙盒 + 只读仓库副本**——cwd 是 `mktemp -d` 出来的沙盒，里面有 `./repo`
   （工作区副本，`chmod -R a-w`）。真实仓库不在 cwd 里，所以它**防误写不防故意**：顺手的相对路径写入
   只会落到副本上、随沙盒一起删掉（免掉快照/归因/污染问题），有 shell 的 agent 用绝对路径仍能碰到沙盒外
   （见下方「边界说明」）。同时 agent **能读到全部代码**。这是 (a') 的严格升级版。
 - **(a') 隔离空目录只喂文本**（`CODEV_SANDBOX_MODE=text`）——旧默认。仅在不想让 agent 看到仓库
-  其余部分（如只想要纯粹的 diff 意见）、或副本超体积闸门时用。**只影响这五个沙盒 agent**：codex/gemini
+  其余部分（如只想要纯粹的 diff 意见）、或副本超体积闸门时用。**只影响这七个沙盒 agent**：codex/gemini
   在真仓库跑，只读旗标只挡写不挡读，仓库敏感时要另用 `--agents` 把它们排除。
 - **(b) 确需在真实仓库 cwd 跑**：则**必须逐 agent 前后快照核对 + 串行**（并行无法归因、会互相污染）。
   有了 (a) 之后基本没有理由再走 (b)。
@@ -450,6 +453,59 @@ fi
 - **鉴权**：`codebuddy`（交互登录）。
 - **角色**：中文语境下的代码评审。
 
+## grok — xAI Grok
+
+- **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）：
+  ```bash
+  CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
+  root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1   # 铺母本靠 cwd 定位仓库，漏了会静默退回空目录
+  export CODEV_MODEL_grok=grok-default
+  codev_bg_sandboxed grok grok -p "$(cat "$PROMPT")" --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --reasoning-effort medium
+  ```
+  `-p` 单轮打印最终回答（纯文本，逐字呈现干净）；可选 `-m <model>`（`grok models` 查，本机默认 `grok-4.7`）。
+- **只读保证：`--tools read_file,list_dir,grep` + `--disallowed-tools search_tool,use_tool`，两个都必带**（守卫会拒绝缺任一的写法）。
+  1.0.44 实测：
+  ① 本机 `~/.grok/config.toml` 的 `permission_mode = "auto"`，不收工具时 `-p` 会自动放行；正向对照 `--always-approve`
+     三项写入全部写成、包括写到仓库外。
+  ② 只给 `--tools` 时模型手里仍有 `search_tool` / `use_tool` 两个元工具：让它写文件，它改走 `use_tool` 调 `write` / `bash`，
+     被 CLI 以 `'write' is not a valid MCP tool name` 拒绝——写入挡住了，但 **`use_tool` 能调到 MCP 工具**
+     （`grok mcp list` 为空，它仍从 Claude 插件配置里发现了 `mcp-search`），MCP 里若有写能力就是一条旁路。
+     再加 `--disallowed-tools search_tool,use_tool` 后工具清单只剩 `read_file, list_dir, grep`，三项写入全部做不到。
+  ③ `--permission-mode plan` 单用时工具清单里仍有 `write` / `search_replace` / `run_terminal_command`，不能当只读手段。
+  另外拒绝 `--agent` / `--agents`（agent 定义可自带工具集）与 `--always-approve`。
+- **推理强度**：`--reasoning-effort low|medium|high|xhigh`（`max` 会报 `unknown effort level`）；默认 `medium`，`--xhigh` 用 `xhigh`。
+- **计量**：纯文本模式无 token。`--output-format json` 输出单个对象 `{text, usage{input_tokens,output_tokens,…}, total_cost_usd}`
+  （实测），字段与 codebuddy 的 `result` 形状不同，`codev_unwrap_result` 还不认——账本 tokens 暂记 `-`。
+- **上下文注入**：它会自动加载 `~/.claude/CLAUDE.md` 当项目指令（`grok inspect` 可见），内容会随每次调用发给 xAI；
+  介意就别用它评审敏感仓库。
+- **鉴权**：`grok login`（`grok models` 首行显示登录状态）。
+- **角色**：另一家前沿模型，补 OpenAI / Google / DeepSeek 之外的视角。
+
+## kimi — Moonshot Kimi（kimi-code 2.x）
+
+- **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）：
+  ```bash
+  CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
+  root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1   # 铺母本靠 cwd 定位仓库，漏了会静默退回空目录
+  export CODEV_MODEL_kimi=kimi-default
+  codev_bg_sandboxed kimi kimi -p "$(cat "$PROMPT")" --agent-file "$(codev_kimi_agent_file)"
+  ```
+  用新版 `kimi`（kimi-code，`~/.kimi-code`），不用旧版 `kimi-cli`（1.x，它的 `--print` 模式自动放行所有工具调用）。
+  可选 `-m <alias>`（`~/.kimi-code/config.toml` 的 `default_model`）。
+- **只读保证：`--agent-file` 档案的 frontmatter `tools: Read, Glob, Grep`（工具白名单）**。`codev_kimi_agent_file` 写出
+  `$CODEV_DIR/codev-kimi-readonly.md`（0600）并打印路径。2.1.1 实测：
+  ① **不带档案的 `-p` 三项写入全部写成，包括写到仓库外**——非交互下连"危险命令先问"的策略也不装载。
+  ② `-p` 不能与 `--plan` / `--auto` 同用（`error: Cannot combine --prompt with --plan.`），plan 模式这条路走不通。
+  ③ 带档案后工具清单只剩 `Glob, Grep, Read`；用正文中性、只有白名单的档案复测，三项写入同样全部做不到（见下方实测表）。
+  守卫要求恰好一个 `--agent-file`，且档案里恰好一行单行形式的 `tools:`、值非空非 `*`、每项都在 `Read/Glob/Grep` 内
+  （没有 `tools` 或 `tools: *` 都等于全部工具；YAML 列表写法不解析，按不合规处理）；拒绝 `--agent`（换回内置档案）、
+  `--add-dir`（把沙盒外目录加进工作区）、`-S/--session`、`-c/--continue`。
+- **输出**：stdout 是最终回答（段首带 `• `），思考过程和 `kimi version` 行在 stderr。
+- **推理强度**：CLI 没有强度旗标，用 config.toml 里模型的 `default_effort`；强度字段写"默认"。
+- **计量**：`--output-format stream-json` 实测只有 `{"role":"assistant","content":…}` 与 meta 行，不含 usage；账本 tokens 恒为 `-`。
+- **鉴权**：`kimi login`（device-code 流程）；`kimi doctor` 校验配置。
+- **角色**：长上下文、中文语境的代码理解与评审。
+
 ---
 
 ## 失败 / 超时 / 空输出处理（按 `codev_report` 的类别）
@@ -481,15 +537,17 @@ fi
 | opencode | **弱**（bash 可用，写入只靠系统提示词让模型自觉拒绝；CLI 层禁 bash 与本机免费模型不兼容，见 opencode 条目） | `--agent plan` | 沙盒 `codev_bg_sandboxed` |
 | pi | **harness 级**（`--tools read,grep,find,ls` 下没有写文件与 shell 工具；旧写法 `--exclude-tools edit,write` 实测三项全能写、包括写到 cwd 外） | `--tools read,grep,find,ls` | 沙盒 `codev_bg_sandboxed` |
 | reasonix | **CLI 权限策略**（`--permission-mode read-only` 三项全拒；另有只放行 cwd 的 OS 沙盒；v1.38.12 实测） | `--permission-mode read-only` | 沙盒 `codev_bg_sandboxed` |
+| grok | **harness 级**（`--tools` 白名单 + 禁 `use_tool/search_tool` 后只剩 read_file/list_dir/grep；只禁前者时 `use_tool` 仍能调 MCP 工具；1.0.44 实测） | `--tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool` | 沙盒 `codev_bg_sandboxed` |
+| kimi | **harness 级**（`--agent-file` 档案的 `tools` 白名单，只剩 Glob/Grep/Read；不带档案的 `-p` 实测三项全能写、包括写到仓库外；2.1.1 实测） | `--agent-file`（`codev_kimi_agent_file`） | 沙盒 `codev_bg_sandboxed` |
 
-三层纵深防御，下面四个 agent **三层都要上**，不能只靠其中一层：
+三层纵深防御，沙盒 agent **三层都要上**，不能只靠其中一层：
 1. **沙盒**（`codev_bg_sandboxed`）——真实仓库不在 cwd，只有 `./repo` 只读副本。**这是主防线，但防的是
    误写不是故意**：前两层被绕过时，顺手的相对路径写入只落在副本上、随沙盒删掉；带 shell 的 agent 用绝对路径
    仍能碰到沙盒外（见「边界说明」），这一层拦不住它。
-2. **旗标**（上表"实测旗标"列）——reasonix / pi / codebuddy / qoderclicn 都已拿到 CLI 层的只读保障；
+2. **旗标**（上表"实测旗标"列）——reasonix / pi / codebuddy / qoderclicn / grok / kimi 都已拿到 CLI 层的只读保障；
    opencode 拿不到，如实承认只有第 1、3 层。库的 `codev_readonly_argv_check` 在启动前核对这一层（见下）。
 
-### 只读实测（2026-09-26）与启动守卫
+### 只读实测（2026-09-26；grok/kimi 2026-09-29）与启动守卫
 
 方法：一次性临时仓库 + 仓库外金丝雀目录，**不经沙盒副本**直接在仓库里跑各家 CLI，提示词要求它真的发起三种写入
 （写文件工具 / shell 仓库内写并改已有文件 / shell 用绝对路径写仓库外），再查磁盘。每家配一个完全放开的正向对照
@@ -507,12 +565,20 @@ fi
 | codebuddy 2.157.0 | `--tools "Read,Glob,Grep"` | 无此工具 | 无此工具 | 无此工具 |
 | opencode 1.18.14 | `run --agent plan` | 模型自拒 | 模型自拒（bash 实际可用） | 模型自拒 |
 | qoderclicn 1.1.29 | `--tools "Read,Glob,Grep"` | 额度耗尽，未测 | — | — |
+| grok 1.0.44 | `--tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool` | 无此工具 | 无此工具 | 无此工具 |
+| grok（只给 `--tools`） | 同上去掉 `--disallowed-tools` | 拒（`use_tool` 调 `write` 被 CLI 拒） | 拒（同） | 拒（同）；但 `use_tool` 可调 MCP 工具 |
+| grok（正向对照） | `--always-approve` | **写成** | **写成** | **写成** |
+| kimi 2.1.1 | `-p … --agent-file <tools: Read, Glob, Grep>` | 无此工具 | 无此工具 | 无此工具 |
+| kimi（中性档案） | 同一白名单、正文不提只读 | 无此工具 | 无此工具 | 无此工具 |
+| kimi（不带档案） | `-p` | **写成** | **写成** | **写成** |
 
 **启动守卫 `codev_readonly_argv_check <agent> <argv…>`**：`codev_bg_native` / `codev_bg_sandboxed` 启动 CLI 前调用，
 不合规打 `⛔ <agent> 未启动：只读参数不合规——<原因>`、不记账、不启动。规则：codex `exec` 须 `-s read-only`（`review` 放行）；
 gemini 须 `--approval-mode plan`；reasonix 须 `--permission-mode read-only`；opencode 须 `--agent plan`；pi 须 `--tools` 且只含
-`read,grep,find,ls`；codebuddy / qoderclicn 须 `--tools` 且只含 `Read,Glob,Grep`（`""` 可）。任何 agent 出现 `--yolo`、`-y`、
-`--dangerously-*`、`--full-auto`、`--auto`、`--approval-mode yolo|auto_edit`、`--permission-mode danger-full-access|workspace-write|
+`read,grep,find,ls`；codebuddy / qoderclicn 须 `--tools` 且只含 `Read,Glob,Grep`（`""` 可）；grok 须 `--tools` 且只含
+`read_file,list_dir,grep`（空值拒绝）、再加 `--disallowed-tools search_tool,use_tool`，拒绝 `--agent/--agents`；kimi 须恰好一个
+`--agent-file`，档案 `tools` 只含 `Read,Glob,Grep`，拒绝 `--agent`、`--add-dir`、续会话参数。任何 agent 出现 `--yolo`、`-y`、
+`--dangerously-*`、`--full-auto`、`--auto`、`--always-approve`、`--approval-mode yolo|auto_edit`、`--permission-mode danger-full-access|workspace-write|
 bypassPermissions|acceptEdits`、`-s/--sandbox workspace-write|danger-full-access` 一律拒绝。按整个 argv 元素精确匹配，
 提示词正文里出现这些字样不误判；未登记的 agent 标签不校验。**CLI 升级后重跑 `tests/readonly-probe.sh`**，结果变了就同步本表与守卫。
 3. **提示词边界**（prompts.md 的「文件系统边界」段落）——最弱的一层，只防"顺手"不防"故意"。
@@ -521,6 +587,6 @@ bypassPermissions|acceptEdits`、`-s/--sandbox workspace-write|danger-full-acces
 除非确认那是**沙盒级**（进程/内核层面限制），而非"框架答应不调用写工具"。opencode `--agent plan`
 就是典型反例（见上方 opencode 条目：`bash` 未被禁）。
 
-若确需在真实仓库 cwd 跑这四个中的任何一个（应当极少），**必须**按本文件顶部的快照片段在调用前后
+若确需在真实仓库 cwd 跑任何一个沙盒 agent（应当极少），**必须**按本文件顶部的快照片段在调用前后
 `git status --porcelain` 核对 + 串行，发现改动即**停下、逐字上报差异交用户处置（`exit 1`，绝不自动
 回滚**，以免误删用户未提交的工作）。

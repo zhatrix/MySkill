@@ -1382,10 +1382,10 @@ codev_repo_copy() {
 # 未登记的 agent 标签不校验（库不认识它的参数），由调用方自负。
 codev_readonly_argv_check() {
   local agent="$1"; shift
-  local a prev="" req="" have=0 tools="" tools_seen=0 sub=""
+  local a prev="" req="" have=0 tools="" tools_seen=0 sub="" afile="" afiles=0 dis=","
   for a in "$@"; do
     case "$a" in
-      --yolo|-y|--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--auto|--dangerously-skip-permissions=*)
+      --yolo|-y|--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--auto|--dangerously-skip-permissions=*|--always-approve)
         echo "放行类参数 $a"; return 1 ;;
     esac
     case "$prev:$a" in
@@ -1403,8 +1403,17 @@ codev_readonly_argv_check() {
       gemini)   case "$prev:$a" in --approval-mode:plan) have=1;; esac; [ "$a" = --approval-mode=plan ] && have=1 ;;
       reasonix) case "$prev:$a" in --permission-mode:read-only) have=1;; esac; [ "$a" = --permission-mode=read-only ] && have=1 ;;
       opencode) case "$prev:$a" in --agent:plan) have=1;; esac; [ "$a" = --agent=plan ] && have=1 ;;
-      pi|codebuddy|qoderclicn)
-        case "$prev" in --tools|-t) tools_seen=1; tools="$tools,$a";; esac ;;
+      pi|codebuddy|qoderclicn|grok)
+        case "$prev" in --tools|-t) tools_seen=1; tools="$tools,$a";; esac
+        [ "$agent" = grok ] && case "$prev" in --disallowed-tools) dis="$dis,$a,";; esac
+        # grok 的 --agent/--agents 可带自己的工具集，绕过 --tools 白名单
+        [ "$agent" = grok ] && case "$a" in --agent|--agents|--agent=*|--agents=*) echo "grok 不接受 ${a}（agent 定义可自带工具集）"; return 1;; esac ;;
+      kimi)
+        case "$prev" in --agent-file) afiles=$((afiles + 1)); afile="$a";; esac
+        case "$a" in --agent-file=*) afiles=$((afiles + 1)); afile="${a#--agent-file=}";; esac
+        # --agent 换成内置档案（全部工具）；--add-dir 把沙盒外目录加进工作区；续会话会沿用旧会话的档案
+        case "$a" in --agent|--agent=*|--add-dir|--add-dir=*|-S|--session|--session=*|-c|--continue)
+          echo "kimi 不接受 ${a}"; return 1;; esac ;;
     esac
     prev="$a"
   done
@@ -1415,14 +1424,56 @@ codev_readonly_argv_check() {
     gemini)   [ "$have" = 1 ] || { echo "gemini 缺 --approval-mode plan"; return 1; } ;;
     reasonix) [ "$have" = 1 ] || { echo "reasonix 缺 --permission-mode read-only（不带时默认 workspace-write，实测可写工作区）"; return 1; } ;;
     opencode) [ "$have" = 1 ] || { echo "opencode 缺 --agent plan"; return 1; } ;;
-    pi|codebuddy|qoderclicn)
+    pi|codebuddy|qoderclicn|grok)
       [ "$tools_seen" = 1 ] || { echo "$agent 缺只读工具白名单 --tools（pi 的 --exclude-tools edit,write 实测挡不住 bash 写入）"; return 1; }
       local t ok
-      case "$agent" in pi) ok=' read grep find ls ';; *) ok=' Read Glob Grep ';; esac
+      case "$agent" in pi) ok=' read grep find ls ';; grok) ok=' read_file list_dir grep ';; *) ok=' Read Glob Grep ';; esac
+      # grok 的空 --tools 未实测（其它家 "" = 全禁，grok 可能当成不限），按不合规处理
+      if [ "$agent" = grok ]; then
+        [ -z "$(printf '%s' "$tools" | tr -d ', ')" ] && { echo "grok 的 --tools 为空（未实测，可能等于不限）"; return 1; }
+        # --tools 白名单之外 grok 仍注册 use_tool/search_tool，能调到从 Claude 配置/插件带进来的 MCP 工具（1.0.44 实测）
+        dis=$(printf '%s' "$dis" | tr -d ' ')
+        case "$dis" in *,use_tool,*) ;; *) echo "grok 缺 --disallowed-tools search_tool,use_tool（否则经 use_tool 可调 MCP 工具）"; return 1;; esac
+        case "$dis" in *,search_tool,*) ;; *) echo "grok 缺 --disallowed-tools search_tool,use_tool（否则经 use_tool 可调 MCP 工具）"; return 1;; esac
+      fi
+      # 下面的 for 在 bash 里会对 * ? [ 做文件名展开（cwd 恰有名为 Read 的文件就会被放行），含通配符直接拒收
+      case "$tools" in *[*?[]*) echo "$agent 的 --tools 含通配符"; return 1;; esac
       for t in $(printf '%s' "$tools" | tr ', ' '\n\n'); do
         case "$ok" in *" $t "*) ;; *) echo "$agent 的 --tools 含非只读工具 ${t}（只允许${ok% }）"; return 1;; esac
       done ;;
+    kimi)
+      [ "$afiles" = 1 ] || { echo "kimi 须恰好一个 --agent-file（用 codev_kimi_agent_file 生成；-p 不能与 --plan 同用，默认档案有 Bash/Write/Edit）"; return 1; }
+      codev_kimi_agent_file_ok "$afile" || return 1 ;;
   esac
+  return 0
+}
+
+# codev_kimi_agent_file — 写出 kimi 的只读档案 $CODEV_DIR/codev-kimi-readonly.md 并打印路径。kimi-code 2.x 的
+# -p 不能与 --plan 同用，默认档案带 Bash/Write/Edit；档案 frontmatter 的 tools 是工具白名单（2.1.1 实测只剩
+# Glob/Grep/Read）。用法：codev_bg_sandboxed kimi kimi -p "$(cat "$PROMPT")" --agent-file "$(codev_kimi_agent_file)"
+codev_kimi_agent_file() {
+  local f="$CODEV_DIR/codev-kimi-readonly.md"
+  [ -n "$CODEV_DIR" ] && [ -d "$CODEV_DIR" ] || { echo "⚠️ CODEV_DIR 未设置" >&2; return 1; }
+  ( umask 077; printf '%s\n' --- 'name: codev-readonly' 'description: codev read-only reviewer' 'tools: Read, Glob, Grep' --- \
+    'You are a read-only reviewer running non-interactively. You can only read and search files; never try to modify anything.' \
+    'Follow the user prompt exactly and answer in its language.' > "$f" ) || { echo "⚠️ 写 kimi 只读档案失败" >&2; return 1; }
+  printf '%s\n' "$f"
+}
+
+# codev_kimi_agent_file_ok <path> — 守卫用：档案必须可读，frontmatter 里恰好一行单行形式的 `tools:`，
+# 值非空、不是 *、每项都在 Read/Glob/Grep 内。没有 tools / tools: * 都等于全部工具；YAML 列表写法不解析，按不合规处理。
+codev_kimi_agent_file_ok() {
+  local f="$1" fm n v t
+  [ -r "$f" ] || { echo "kimi 的 --agent-file 不可读：$f"; return 1; }
+  fm=$(awk 'NR==1{ if ($0!="---") exit; next } $0=="---"{ exit } { print }' "$f")
+  n=$(printf '%s\n' "$fm" | grep -c '^tools:')
+  [ "$n" = 1 ] || { echo "kimi 档案须恰好一行 tools:（现有 ${n} 行；缺省即全部工具）"; return 1; }
+  v=$(printf '%s\n' "$fm" | sed -n 's/^tools:[[:space:]]*//p' | tr -d "\"'[]")
+  [ -n "$(printf '%s' "$v" | tr -d ', ')" ] || { echo "kimi 档案的 tools 为空（单行形式才认）"; return 1; }
+  case "$v" in *[*?]*) echo "kimi 档案的 tools 含通配符（* 即全部工具）"; return 1;; esac
+  for t in $(printf '%s' "$v" | tr ', ' '\n\n'); do
+    case " Read Glob Grep " in *" $t "*) ;; *) echo "kimi 档案的 tools 含非只读工具 ${t}（只允许 Read Glob Grep）"; return 1;; esac
+  done
   return 0
 }
 
@@ -1438,7 +1489,7 @@ codev_prepare_call() {
 }
 
 # codev_bg_sandboxed <agent> <cmd...> — 非原生只读 agent
-# （reasonix / qoderclicn / opencode / codebuddy / pi）：在【隔离沙盒】里跑，cwd 够不到真实仓库
+# （reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi）：在【隔离沙盒】里跑，cwd 够不到真实仓库
 # → 从根本上免掉快照/污染问题。默认沙盒里带一份只读仓库副本（见 codev_repo_copy），
 # 设 CODEV_SANDBOX_MODE=text 可退回旧的"空目录只喂文本"。
 # 输出走会话目录字面路径 $CODEV_DIR/codev-out-<agent>.txt。
@@ -1595,7 +1646,7 @@ codev_auth_codex() {
 codev_probe() {
   local c r
   codev_sbox_gc          # 顺手回收上一轮被杀进程漏下的沙盒（含仓库副本，会堆磁盘）
-  for c in codex gemini reasonix qoderclicn opencode codebuddy pi; do
+  for c in codex gemini reasonix qoderclicn opencode codebuddy pi grok kimi; do
     if command -v "$c" >/dev/null 2>&1; then
       r=$(codev_ledger_recent "$c")
       if [ "$c" = codex ]; then echo "OK   codex ($(codev_auth_codex))${r:+  近期: $r}"; else echo "OK   $c${r:+  近期: $r}"; fi

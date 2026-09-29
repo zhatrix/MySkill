@@ -1,7 +1,7 @@
 ---
 name: codev
 description: >
-  Use when 用户要多个外部模型（codex / gemini / reasonix / qoderclicn / opencode / codebuddy / pi）
+  Use when 用户要多个外部模型（codex / gemini / reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi）
   对方案、代码改动、spec 或实施计划文档做独立评审、头脑风暴、对抗挑战或咨询，并由 Claude 做跨模型综合。
   触发词："多 agent 评审 / 第二意见 / 头脑风暴 / 跨模型 / 让 codex 挑刺 / 评审我的改动 / 外审 /
   评审这份 spec·计划 / 第 N 轮评审 / codev / codev review / codev brainstorm / codev challenge / codev consult"。
@@ -33,12 +33,12 @@ allowed-tools:
   - **两个调用入口启动前都会核对只读参数**（`codev_readonly_argv_check`，按 2026-09-26 各家实测定规则，见 `agents.md`
     「只读实测」）：缺必备参数或带 `--yolo` / `-y` / `--dangerously-*` / `--auto` 等放行参数，打 `⛔ 未启动` 不记账。
     实测里除 codex 外，参数一错各家都能写到仓库外——别绕过它，照 agents.md 的命令抄。
-  - **其余五个**（reasonix / qoderclicn / opencode / codebuddy / pi）→ `codev_bg_sandboxed`，在
+  - **其余七个**（reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi）→ `codev_bg_sandboxed`，在
     **隔离沙盒**里跑：cwd 是 `mktemp -d` 出来的沙盒，真实仓库**不在**里面，但沙盒内铺了一份
     `./repo` —— 工作区（含未提交改动）的**只读副本**。它们既能读全部代码，写入默认只落到副本上、
     随沙盒删掉。再叠加各自的只读/禁工具旗标（见 `agents.md` 表格）+ 提示词边界，共三层。
     **这是 cwd 隔离 + 副本/母本 `a-w`，不是 OS 级沙盒**：防的是误写；同用户进程刻意枚举 `$TMPDIR`
-    仍能找到并改回权限，防不了恶意 agent。**仓库敏感时要做两件事**：`CODEV_SANDBOX_MODE=text` 让五个沙盒 agent
+    仍能找到并改回权限，防不了恶意 agent。**仓库敏感时要做两件事**：`CODEV_SANDBOX_MODE=text` 让七个沙盒 agent
     只拿提示词文本；**同时 `--agents` 排除 codex/gemini**——它们在真实仓库里跑，`-s read-only` 只挡写不挡读，
     `.gitignore` 掉的 `.env`、客户数据它们照样读得到，text 模式对它们没有任何作用。
   - **别把第二组挪进真实仓库**，除非确认其旗标是**沙盒级**而非"框架答应不调用写工具"
@@ -170,9 +170,9 @@ codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAI
 3. 无改动 → 问用户："想让 codev 做什么？（头脑风暴新需求 / 评审 / 咨询）"
 
 **推理强度（默认 medium，防超时）**：**高推理强度 + 大提示词是超时的主因**，默认一律用 `medium`
-（有旗标的 codex/reasonix/qoderclicn 才生效；gemini/opencode/codebuddy 无推理强度旗标，用其默认，D 的
+（有旗标的 codex/reasonix/qoderclicn/grok 才生效；gemini/opencode/codebuddy/kimi 无推理强度旗标，用其默认，D 的
 状态行"强度"字段留空或写"默认"）。仅当任务确实复杂或用户要更深时升 `high`；用户输入含 `--xhigh` 才对
-支持的 agent 用最高档（codex `xhigh`、reasonix/qoderclicn `max`），并从提示词剔除该词。
+支持的 agent 用最高档（codex/grok `xhigh`、reasonix/qoderclicn `max`），并从提示词剔除该词。
 **升强度前提醒用户会更慢、更易触发超时**。
 
 ---
@@ -194,6 +194,7 @@ codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAI
 - challenge 默认推荐：`codex` + `reasonix`
 - consult 默认推荐：用户指定的那个；未指定则给 2 个推荐
 - `opencode` 极慢，只在用户点名时用。
+- `grok` / `kimi` 2026-09-29 新接入，账本还没有样本：用户点名时用，或第 1 轮第三席想换家时作为候选，推荐语注明"新接入、无历史数据"。
 选项里明确写出"将调用 N 个外部 agent（消耗各自额度）"，账本里近期失败的 agent 在选项描述里注明类别与时间。
 只列 Step 0 中 `OK` 的**外部** agent；`self`（通用机制 G）不进选项、不受 `--agents` 影响、不耗额度，review / 文档评审 / challenge
 每轮固定参与。用户可增减。**用户已用 `--agents` 或在对话里点名 → 不弹问，直接用。**
@@ -268,7 +269,7 @@ README 对用户的承诺是"发给外部模型前会做 secret 扫描"，这一
 `source "$CODEV_DIR/codev-lib.sh"` 拿回全部库函数；输出也走会话目录内的**字面路径**
 `$CODEV_DIR/codev-out-<agent>.txt`（收到完成通知时你按此读；不能用随机 `mktemp`）。骨架「设 CODEV_DIR + source + 一行」：
 ```bash
-# —— 非原生只读 agent（reasonix/qoderclicn/opencode/codebuddy/pi）：隔离沙盒 + ./repo 只读副本 ——
+# —— 非原生只读 agent（reasonix/qoderclicn/opencode/codebuddy/pi/grok/kimi）：隔离沙盒 + ./repo 只读副本 ——
 CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"    # <会话目录> = Step 0 打印的字面路径
 cd "$(git rev-parse --show-toplevel)"   # 【必须】铺母本靠 cwd 定位仓库：后台 shell 的 cwd 不保证在仓库内，
                                         # 漏了这行会静默退回空目录模式（agent 重新变瞎，且 ▶ 行才看得出来）
@@ -287,6 +288,10 @@ codev_bg_sandboxed reasonix reasonix run "$(cat "$PROMPT")" --effort high --perm
 #              usage/total_cost_usd。库的 codev_unwrap_result 会自动把 .result 还原成正文再归一化用量，
 #              逐字呈现不受影响；去掉它就回到"token 恒记 0"的盲区。
 #   opencode   run --agent plan          （很慢，务必后台；bash 实际可用、写入只靠模型自觉拒绝——最弱一档，只在用户点名时用）
+#   grok       -p "…" --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --reasoning-effort medium
+#              （两个都必带：本机默认 permission_mode=auto 会放行写入；只给 --tools 时 use_tool 仍能调 MCP 工具）
+#   kimi       -p "…" --agent-file "$(codev_kimi_agent_file)"   （不带档案的 -p 实测三项写入全写成、包括仓库外；
+#              -p 不能与 --plan 同用，只读全靠档案的 tools 白名单）
 # 库函数自动：▶启动行 / 无-timeout 跳过并清空旧输出 / mktemp 沙盒 + ./repo 只读副本 /
 #            umask 077(子shell内) / 捕 agent 退出码 / 收尾删沙盒 / ✔或⚠️上报。
 # 副本超体积闸门（默认 100MB，CODEV_MAX_COPY_KB 可调、上限 1GB）或非 git 仓库时自动退回空目录模式，▶ 行会标出；
@@ -314,7 +319,7 @@ codev_bg_native codex codex review "$(cat "$PROMPT")" -c 'model_reasoning_effort
   默认模型；codex 不用设，库从 stderr banner 取）。没设就记 `unknown`，commit trailer 与统计都会失真；
 - **无 timeout 时**：`codev_bg_*` 会自动跳过该 agent（后台裸跑=永久挂起）并清空其旧输出文件；确要它参与就改前台串行或装 coreutils；
 - **只读隔离**：codex/gemini 用 `codev_bg_native`（沙盒级只读，在真实仓库根跑，可并行）；
-  reasonix/qoderclicn/opencode/codebuddy/pi 用 `codev_bg_sandboxed`（隔离沙盒 + `./repo` 只读副本，
+  reasonix/qoderclicn/opencode/codebuddy/pi/grok/kimi 用 `codev_bg_sandboxed`（隔离沙盒 + `./repo` 只读副本，
   见 agents.md (a)/(a')/(b)）；
 - **库缺失即中止**：Step 0 的 `cp`/`source` 已带 `|| exit 1`，库拷贝失败会直接停下报错（不再"手抄内联"——
   98 行库靠人肉内联极易出错）。若真遇到，检查 `<SKILL_DIR>` 是否替换成头部 Base directory 字面值后重跑 Step 0。
