@@ -54,7 +54,8 @@ allowed-tools:
   "读后再改 / 最小改动 / 表单错误用 errorText / 删除就彻底删"）。
 
 参考文件（按需 Read，不要一次性全读）：
-- `references/agents.md` — 每个 agent 的精确调用命令、探测/鉴权、超时、只读策略、失败处理。
+- `references/agents.md` — 共享库函数表、主力 agent（`codex` / `reasonix` / `qoderclicn`）调用命令、只读策略与失败处理。
+- `references/agents-extra.md` — 低频 / 备选 agent（`codebuddy` / `pi` / `gemini` / `grok` / `kimi` / `opencode`）调用细节；**仅在用户点名或主力全部限流需换家补位时按需 Read**。
 - `references/prompts.md` — 发给外部 agent 的提示词模板（含文件系统边界）。
 - `references/synthesis.md` — 跨模型综合、一致性矩阵、PASS/FAIL 门禁规则。
 - `references/changelog.md` — 发生文件修改时调用 `prowler-changelog`、选择日志路径、逐项记录实际变更；只读评审不新增变更条目。
@@ -71,8 +72,9 @@ allowed-tools:
 ```bash
 # 建【本次会话专属目录】并把共享函数库拷进去：后台是独立 shell、不继承变量/函数，靠字面路径 source
 # 拿到它。per-session 目录（而非固定 /tmp/codev-*）避免并发的两个 /codev run 互相覆盖输出、以及
-# 收尾清理误删对方文件。<SKILL_DIR> 用本 skill 头部给出的 "Base directory" 字面替换。
-CODEV_DIR=$(mktemp -d -t codev.XXXXXX) || { echo "FATAL: 无法建会话目录"; exit 1; }
+# 收尾清理误删对方文件。用 "${TMPDIR:-/tmp}/codev.XXXXXX" 模板（macOS BSD mktemp 的 -t 会把 codev.XXXXXX
+# 当字面前缀再拼随机串，造出 codev.XXXXXX.xxxx）。<SKILL_DIR> 用本 skill 头部给出的 "Base directory" 字面替换。
+CODEV_DIR=$(mktemp -d "${TMPDIR:-/tmp}/codev.XXXXXX") || { echo "FATAL: 无法建会话目录"; exit 1; }
 export CODEV_DIR
 cp "<SKILL_DIR>/bin/codev-lib.sh" "$CODEV_DIR/codev-lib.sh" \
   || { echo "FATAL: codev-lib.sh 未找到——检查 <SKILL_DIR> 是否已替换成头部 Base directory 字面值"; exit 1; }
@@ -91,21 +93,18 @@ codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAI
 - **发现台账**（`~/.local/state/codev/findings.tsv`，Claude 在综合后用 `codev_finding_add` 逐条记）：
   `codev_stats` 给每个 agent/模型的"声称 P1 里亲验成立的比例"和"独家且成立"数。样本少于 20 条时只当参考，
   不据此改推荐组合；累积够了在 A1 的选项描述里附一句"近 N 条 P1 成立率 x/y"。
-- **意见与判断记录**（`~/.local/state/codev/opinions.tsv`，综合时用 `codev_opinion_add` 逐条记）：
-  发现台账一条发现只有一行、只装 Claude 的最终裁决，**"谁提出、谁采纳、谁存疑、各自给的级别和修法"存不下**，
-  事后回看只剩一个合成结论。意见记录按 `<repo> <doc> <轮次> <agent> <模型> <role> <问题ID> <立场> <级别> <修法> <备注>`
-  一个主体一条立场一行（role = 评审/判断/自审/复核，立场 = 提出/采纳/驳回/存疑/未返回）。
-  写入前设 `CODEV_TASK_ID=<稳定任务标识>`，跨会话恢复沿用；未设置时库取 `CODEV_DIR` 会话名。新记录第 13 列保存 task，旧 12 列仍可回放并提示身份限制。
+- **意见与判断记录**（`~/.local/state/codev/opinions.tsv`，**仅在显式启用双判断者模式时**用 `codev_opinion_add` 逐条记）：
+  **默认单判断者模式（编排器 Claude 独立亲验裁决，占实际使用 90%+）只写 `findings.tsv`，不再双写 `opinions.tsv`**（09-26 至 11-16
+  强行双写导致 64.8% 漏记、91.5% 单方橡皮图章重复记账）。仅当用户显式指定两位判断者（如 Claude + Codex 对去重清单做第二阶段独立投票）
+  时才启用：按 `<repo> <doc> <轮次> <agent> <模型> <role> <问题ID> <立场> <级别> <修法> <备注>` 记录各方提出与判断票，主 agent 标签固定写
+  `claude`（勿混写 `orchestrator`/`self`/`check`）；**只有判断组成员未对该条投票才记 `role=判断, stance=未返回`**，切勿把第 1 阶段评审员
+  “未独立提出该问题”误记成 `判断 未返回`（会触发回放假死锁）。写入前设 `CODEV_TASK_ID=<稳定任务标识>`，跨会话恢复沿用。
 - **轮次趋势**（`codev_round_trend <仓库名> <文档 slug>`）：评审对象历史每轮的 发现数 / 声称 P1 / 亲验成立 P1 / 参与 agent。
-  **`--round N ≥ 2` 或续跑一个已评过的对象，发外审前先打印它**；累计 ≥ 5 轮它会提示 synthesis.md §6 的上限——停下和用户看范围，
-  不得直接开下一轮（9/11-9/25 一份计划跨会话磨到第 14 轮，每个新会话只看见自己那几轮）。
-  三个账本的 `<文档 slug>` 只用一个：与 `codev_archive` 首参、`CODEV_TASK_ID` 相同，别一轮写路径一轮写主名。
+  **`--round N ≥ 2` 或续跑一个已评过的对象，发外审前先打印它**；累计 ≥ 5 轮或第 3 轮起检测到 P1 反弹/多轮未收敛时它会直接告警——停下和用户看范围或按章节冻结，
+  不得直接整篇开下一轮（09-26 至 11-16 仍有文档跑 7 轮并在第 7 轮反弹到 5 条 P1）。
+  账本的 `<文档 slug>` 只用一个：与 `codev_archive` 首参、`CODEV_TASK_ID` 相同，别一轮写路径一轮写主名。
   轮次写数字（`r12` 会被归一成 `12`），agent 列只收小写标签（`codex` / `self` / `check` / `pi`；模型名写模型列，
-  "实跑/推演"写备注）——库会当场拒收不合规的行。
-  同名编号按仓库/对象/轮次/task 隔离，计票只取各判断主体最后追加的立场；可用 `codev_opinions <问题ID> <仓库> <对象> <轮次> <task>` 精确筛选。
-  `codev_opinions [问题ID]` 按问题回放全部原话立场，并直接判出判断组是**一致采纳同一修法 / 一致驳回 /
-  均采纳但修法不同（disputed）/ 未达成一致**——这正是"只执行一致意见"的依据。**缺席显式记 `未返回`，
-  不留空**：空行会在回放里消失，变成"没人反对"。涉及 P1 的有效判断级别分歧、空白或占位修法均不进入执行清单，先澄清或补齐。
+  "实跑/推演"写备注）——库会当场拒收不合规的行。双判断者模式下可用 `codev_opinions [问题ID]` 回放各方立场并核对是否一致采纳同一修法。
 - **超时**：`CODEV_TIMEOUT` 默认 600s，只是兜底卡死进程的安全网。**核实型任务（要求 agent 进仓库逐条核实、
   或文档 > 20KB）在发起后台调用前 `export CODEV_TIMEOUT=1200`**（每个后台调用自包含，须在各自命令里设）。
 
@@ -153,15 +152,16 @@ codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAI
   轮次（默认 1）。N ≥ 2 时按 synthesis.md §6「多轮回流协议」走：提示词标题带轮次、
   附上一轮发现清单（含已驳回项）要求回归核对、内联两版文档的 `git diff`；G1 自查每轮都做（第 1 轮看对象本身，N ≥ 2 看回流 diff）。
 - `--auto [--max-rounds K]`（同上仅三种评审模式；默认 K=3，上限 5）：自动连跑多轮直到收敛，**只在开始时问一次**（agent 组合 +
-  轮次上限 + 预算），之后每轮 G1 自查 → 外审 + G2 自评（并行）→ 综合（0.4-0.6 → 矩阵/门禁）→ 回流 → `codev_archive` +
-  `codev_commit_round` → 记录行 → 判停，不再逐轮询问。
+  轮次上限 + 预算），之后每轮 G1 自查 → 外审（默认不起固定 G2 `self`，仅主力限流缺席时补位）→ 综合（0.4-0.6 → 矩阵/门禁）→ 回流 →
+  `codev_archive` + `codev_commit_round` → 记录行 → 判停，不再逐轮询问。
   停止条件与流程见 synthesis.md §6.3。没有 `--auto` 时每轮结束仍停下问用户是否开下一轮。
 - `review` 的首个非开关参数若是**存在的文件路径**（`.md`/`.txt`/`.rst`），就是文档评审（Step 2F），不是关注点。
 - **轻量单家复审**：`--agents <一家>` 且没有 `--auto` / `--round`，或用户说"让 codex 看一眼 / 第二意见"——**不弹 A1/A2、不起 G1/G2、
   不做矩阵**，只保留：secret 扫描（B）→ 后台调用（C）→ 翻牌 + 账本 → 逐字呈现（E）→ Claude 亲验 P1 → 采纳清单。
   9/11-9/25 用户三次绕开 codev 自己跑 codex 再把 127 行结果贴回来让 Claude 确认，就是因为完整流程对"一次性第二意见"太重。
-- **同一会话里已确认过的组合与分工模式，同一对象的后续轮次沿用，不再弹问**（用户改口或换对象才问；9/11-9/25 单个会话
-  最多弹了 12 次 A1，回答几乎都是"A"/"继续"）。
+- **同一会话里已确认过的组合与分工模式，同一对象的后续轮次不再重复弹问，但第 N ≥ 2 轮自动执行跨轮降配**：自动剔除首轮带上的
+  `reasonix` / `codebuddy` 等扩展 agent，收敛为 `codex`（+ 前置 G1 `check`），除非用户传 `--keep-all-agents` 或本轮显式点名保留
+  （09-26 至 11-16 因无条件沿用首轮组合，`reasonix` 在第 2 轮起仍跑了 36 轮、花费上百元仅产 3 条独家 P1）。
 
 **自动检测（无参数）**：
 1. 查有无改动（覆盖 staged + unstaged + untracked，别只用 `git diff --stat`，它漏掉已 `git add`
@@ -184,21 +184,18 @@ codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAI
 在任何要并行调用外部 agent 的节点，先用 AskUserQuestion 让用户确认**两件事**：
 
 **A1. 调用哪些 agent**（给推荐组合；**先看 Step 0 账本的近期结果，再套下面的默认**）：
-- review / 文档评审**第 1 轮**默认推荐：`codex`（真仓库、最稳）+ `reasonix`（沙盒副本、提示词 ≤45KB 时稳）；
-  第三席按账本挑：`codebuddy`（中文、核实型须 `--max-turns 64` + 收窄 3-5 条）或 `qoderclicn`——
-  二者近期若是 `quota`/`auth` 就别推荐。
-- review / 文档评审**第 N ≥ 2 轮**默认推荐：`codex` + `self`（+ G1 `check`）。reasonix / codebuddy 只在用户点名时加回：
-  9/11-9/25 的多轮核实里它们第 2 轮起多次交出 0 条独家发现（两轮 9M tokens 全是重复项），reasonix 33 次 ok 调用 82 CNY、
-  超时也计费，codebuddy 56 次里 6 次 1200-1800s 超时零输出。推荐语里把这两句数据带上，让用户知道为什么。
-- brainstorm 默认推荐：`codex` + `reasonix` + `gemini`（大上下文发散；免费档常限流且 9/11-9/25 7 次调用 4 次 503 过载，
-  账本会显示；别钉 `-m gemini-2.5-pro`，已下线）
-- challenge 默认推荐：`codex` + `reasonix`
-- consult 默认推荐：用户指定的那个；未指定则给 2 个推荐
-- `opencode` 极慢，只在用户点名时用。
-- `grok` / `kimi` 2026-09-29 新接入，账本还没有样本：用户点名时用，或第 1 轮第三席想换家时作为候选，推荐语注明"新接入、无历史数据"。
+- review / 文档评审**第 1 轮**默认推荐：`codex`（主力，真仓库，近两月贡献 25.5% 独家成立 P1、中位 204s）+ 第二席按复杂度与账本挑
+  `qoderclicn` 或 `reasonix`（沙盒副本、提示词 ≤45KB；注意单次中位 5.3M tokens / ~2 CNY，48/54 轮无独家 P1，仅在首轮重型设计/复杂改动时推荐）。
+- review / 文档评审**第 N ≥ 2 轮**默认推荐：**仅 `codex`（配合前置 G1 `check`）**。`reasonix` / `codebuddy` 第 2 轮起自动剔除，只在用户显式
+  点名或传 `--keep-all-agents` 时保留（09-26 至 11-16 账本：reasonix 56 次 113.76 CNY 仅 6 条独家 P1，第 2 轮起 36 轮仅 3 条独家 P1）。
+- brainstorm / challenge 默认推荐：`codex` + `reasonix`（或 `qoderclicn`）。
+- consult 默认推荐：用户指定的那个；未指定则给 `codex` + 1 个可用备选。
+- **低频 / 备选池**（`codebuddy` / `pi` / `gemini` / `grok` / `kimi` / `opencode`）：近两月合计仅产 2 条独家 P1 且易撞免费/窗口配额或慢速，
+  默认不进推荐组合；**用户点名调用或主力全部 `quota` 需换家补位时，先 Read `references/agents-extra.md` 取精确只读命令**。
 选项里明确写出"将调用 N 个外部 agent（消耗各自额度）"，账本里近期失败的 agent 在选项描述里注明类别与时间。
-只列 Step 0 中 `OK` 的**外部** agent；`self`（通用机制 G）不进选项、不受 `--agents` 影响、不耗额度，review / 文档评审 / challenge
-每轮固定参与。用户可增减。**用户已用 `--agents` 或在对话里点名 → 不弹问，直接用。**
+只列 Step 0 中 `OK` 的**外部** agent。**G2 `self` 默认关闭**（09-26 至 11-16 `G1+G2` 消耗 3,026 万+ Claude Opus tokens，导致主账号频繁 429 限流，
+而 `G2 self` 仅占 8.2% 独家 P1），仅在 `codex` 限流缺席导致有效外部不足、或用户显式要求时才启用补位（见通用机制 G）。
+**用户已用 `--agents` 或在对话里点名 → 不弹问，直接用。**
 
 **A2. 分工模式**（两选一）：
 - **全量模式（默认，交叉验证强）**：每个 agent 都评审/处理**全部内容**。多模型重叠覆盖，最能暴露
@@ -270,39 +267,23 @@ README 对用户的承诺是"发给外部模型前会做 secret 扫描"，这一
 `source "$CODEV_DIR/codev-lib.sh"` 拿回全部库函数；输出也走会话目录内的**字面路径**
 `$CODEV_DIR/codev-out-<agent>.txt`（收到完成通知时你按此读；不能用随机 `mktemp`）。骨架「设 CODEV_DIR + source + 一行」：
 ```bash
-# —— 非原生只读 agent（reasonix/qoderclicn/opencode/codebuddy/pi/grok/kimi）：隔离沙盒 + ./repo 只读副本 ——
-CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"    # <会话目录> = Step 0 打印的字面路径
-cd "$(git rev-parse --show-toplevel)"   # 【必须】铺母本靠 cwd 定位仓库：后台 shell 的 cwd 不保证在仓库内，
-                                        # 漏了这行会静默退回空目录模式（agent 重新变瞎，且 ▶ 行才看得出来）
-PROMPT="$CODEV_DIR/codev-prompt-reasonix.txt"            # 提示词文件（前一步已写好，含「工作副本」段）
-export CODEV_TIMEOUT=1200               # 核实型/大文档任务才加；普通 diff 评审用默认 600
-codev_bg_sandboxed reasonix reasonix run "$(cat "$PROMPT")" --effort high --permission-mode read-only --metrics "$CODEV_DIR/codev-metrics-reasonix.json" -p
-# 首参是 agent 标签，其后是该 agent 的完整命令 argv（换成 agents.md 里目标 agent 的精确命令即可）。
-# ⚠️ 各 agent 的必备旗标不同，务必照 agents.md 抄，别省：
-#   reasonix   --effort high --permission-mode read-only --metrics <json> -p （medium 会直接报错退出，它是"默认 medium"的例外；
-#              不带 --permission-mode read-only 时默认 workspace-write，实测可写；metrics 给 token）
-#   pi         -p --provider deepseek --model deepseek-v4-pro --thinking high --no-session --no-context-files --tools read,grep,find,ls -- "…"
-#              （只读白名单；旧写法 --exclude-tools edit,write 实测三项全能写、包括写到沙盒外）
-#   qoderclicn --tools "Read,Glob,Grep" -p "…"   （只读工具白名单；别用 --tools ""，那会连读也禁掉）
-#   codebuddy  --effort minimal --max-turns 64 --tools "Read,Glob,Grep" --output-format json -p "…"（核实型 64；纯咨询 12）
-#              ⚠️ --output-format json 是【计量必需】：codebuddy 无 --metrics，只有 json 输出的末元素带
-#              usage/total_cost_usd。库的 codev_unwrap_result 会自动把 .result 还原成正文再归一化用量，
-#              逐字呈现不受影响；去掉它就回到"token 恒记 0"的盲区。
-#   opencode   run --agent plan          （很慢，务必后台；bash 实际可用、写入只靠模型自觉拒绝——最弱一档，只在用户点名时用）
-#   grok       -p "…" --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --reasoning-effort medium
-#              （两个都必带：本机默认 permission_mode=auto 会放行写入；只给 --tools 时 use_tool 仍能调 MCP 工具）
-#   kimi       -p "…" --agent-file "$(codev_kimi_agent_file)"   （不带档案的 -p 实测三项写入全写成、包括仓库外；
-#              -p 不能与 --plan 同用，只读全靠档案的 tools 白名单）
-# 库函数自动：▶启动行 / 无-timeout 跳过并清空旧输出 / mktemp 沙盒 + ./repo 只读副本 /
-#            umask 077(子shell内) / 捕 agent 退出码 / 收尾删沙盒 / ✔或⚠️上报。
-# 副本超体积闸门（默认 100MB，CODEV_MAX_COPY_KB 可调、上限 1GB）或非 git 仓库时自动退回空目录模式，▶ 行会标出；
-# 想强制旧的"空目录只喂文本"：调用前 export CODEV_SANDBOX_MODE=text。
-
-# —— 原生只读 agent（codex/gemini）：无需沙盒，在仓库根跑 ——
+# —— 主力原生只读 agent（codex）：无需沙盒，在真实仓库根跑 ——
 CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
 cd "$(git rev-parse --show-toplevel)"
 PROMPT="$CODEV_DIR/codev-prompt-codex.txt"
 codev_bg_native codex codex review "$(cat "$PROMPT")" -c 'model_reasoning_effort="medium"'
+
+# —— 常用沙盒只读 agent（reasonix / qoderclicn）：隔离沙盒 + ./repo 只读副本 ——
+CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"    # <会话目录> = Step 0 打印的字面路径
+cd "$(git rev-parse --show-toplevel)"   # 【必须】铺母本靠 cwd 定位仓库，漏了会静默退回空目录
+PROMPT="$CODEV_DIR/codev-prompt-reasonix.txt"
+export CODEV_TIMEOUT=1200               # 核实型/大文档任务才加；普通 diff 评审用默认 600
+export CODEV_MODEL_reasonix=deepseek-v4-pro
+codev_bg_sandboxed reasonix reasonix run "$(cat "$PROMPT")" --effort high --permission-mode read-only --metrics "$CODEV_DIR/codev-metrics-reasonix.json" -p
+# qoderclicn 调用骨架：export CODEV_MODEL_qoderclicn=qoder-default
+#   codev_bg_sandboxed qoderclicn qoderclicn --reasoning-effort medium --tools "Read,Glob,Grep" -p "$(cat "$PROMPT")"
+# 其余六个低频/备选 CLI（codebuddy / pi / gemini / grok / kimi / opencode）的精确只读旗标与计量参数，
+# 调用前【必须】先 Read references/agents-extra.md 原样照抄——库的 codev_readonly_argv_check 会逐家拦截缺参或放行参数。
 ```
 - **推理强度默认 `medium`**（防慢）；**例外：reasonix 必须 `high`/`max`**（DeepSeek thinking 模型
   拒绝 medium，实测直接 exit=1）；
@@ -365,51 +346,42 @@ reasonix ≈ 12 分钟、pi ≈ 13 分钟、self/check ≈ 13 分钟（G1/G2 是
 取不到就**省略该字段**，不要编造。）
 
 ### F. 跨模型综合
-所有 agent（含 G2 的 `self`）返回后，按 `references/synthesis.md`：
+所有本轮参与的 agent（若启用了 G2 `self` 也包含在内）返回后，按 `references/synthesis.md`：
 - **先做事实核查回填**（synthesis.md 0.5，**不可跳过**）：把各 agent「需进一步核实的假设」栏合并成
   一张清单，逐条由 Claude 自己读代码核实、或交给 codex（有真实仓库权限）核实，回填
   成立/不成立/待定后再进矩阵。**agent 因看不到代码给的整体 FAIL 不直接采纳**；
-- **全量模式**：一致性矩阵（都发现 / 多数发现 / 仅某 agent 发现）+ Claude 裁决（采纳/存疑/驳回）；
+- **全量模式**：多个评审方时出一致性矩阵（都发现 / 多数发现 / 仅某 agent 发现）+ Claude 裁决（采纳/存疑/驳回）；单外部评审方（如第 2 轮起只跑 `codex`）直接列核实与裁决清单；
 - **分工模式**：按**关注面拼合**各 agent 结论（不做一致性矩阵，因无重叠），某块只有一个模型看过要
   标注"置信有限、无交叉验证"；
 - **先给每条发现编号** `r<轮次>-<agent>-<两位序号>`（如 `r2-codex-03`），矩阵、裁决、回归核对、已驳回清单全部引用编号
   （synthesis.md 0.4）；综合完成后逐条 `codev_finding_add` 记入发现台账（doc 列 = 归档 slug、轮次 = 数字、agent = 小写标签，
-  三处写错库会当场拒收，别把模型名或"实跑/推演"塞进 agent 列），**同一编号再用 `codev_opinion_add`
-  把各方立场分别记进意见记录**：每个提出它的 agent 一行（role `评审`，立场 `提出`）、每个判断主体一行
-  （role `判断`，立场 采纳/驳回/存疑；没回答该条的记 `未返回`），修法列写各自选定的具体修法——
-  判断组"是否同意相同修法"事后全靠比这一列，`codev_opinions <编号>` 才能回放出当时的分歧；
+  三处写错库会当场拒收）。**默认单判断者模式只记 `findings.tsv`，不调用 `codev_opinion_add`**；仅在用户显式启用**双判断者模式**
+  （如 Claude + Codex 对去重问题做第二阶段独立投票）时，才对同一编号用 `codev_opinion_add` 记各方提出与判断立场，并用 `codev_opinions` 核对一致修法；
 - **P1 采纳前必须 Claude 亲验前提**（synthesis.md 0.6，**不分 A/B 栏**）：agent 标"已查证"的也翻过车
   （枚举存在≠路径可达、"同构"未看触发时序、grep 失败被说成"不存在"）；agent 之间矛盾**以代码为准**；
 - review 模式额外给 **PASS / FAIL 门禁**（出现**已亲验成立**的 P1/critical 即 FAIL）；
-- **「Claude vs 外部 agent」一致率**（synthesis.md §4；凡有 G2 `self` 参与的模式——review / 文档评审 / challenge——必做）：
-  `self` 的发现 vs 外部各家的并集，标出"仅外部发现"（Claude 的盲区）
-  与"仅 self 发现"；
+- **「Claude vs 外部 agent」一致率**（synthesis.md §4）：**仅在本轮启用了 G2 `self`（或此前跑过 `/code-review`）时产出**；默认未起 `self` 时标"本轮未启用 G2 `self`"，不拿 G1 `check` 冒充；
 - 多轮评审（`--round N`）按 synthesis.md §6：回归核对上一轮 + G1 自查 + 收敛判据。
 
-### G. 本 agent 参与：自查 + 自评（review / 文档评审 / challenge 每轮必做，不耗外部额度）
+### G. 本 agent 参与：G1 必做自查 + G2 按需补位自评（不耗外部额度，但消耗 Claude 主账号额度）
 外部 agent 不是唯一的评审方，**Claude 自己也是**——但不能是写提示词、做综合的这个上下文（它对自己写的东西是盲的）。
-两个动作，都用 Agent 工具起**不带本对话上下文**的 general-purpose subagent 执行，Claude 本体只做亲验与综合：
+用 Agent 工具起**不带本对话上下文**的 general-purpose subagent 执行，Claude 本体只做亲验与综合：
 
-**G1. 自查（fan-out 之前）**：用 prompts.md「自审模板」。第 1 轮：对象是评审对象本身（2B 的 `git diff "$BASE"` +
+**G1. 自查（review / 文档评审 / challenge 每轮必做，在 fan-out 之前）**：用 prompts.md「自审模板」。第 1 轮：对象是评审对象本身（2B 的 `git diff "$BASE"` +
 未跟踪文件 / 2F 的文档），没有回归清单；第 N ≥ 2 轮：对象是上一轮回流 diff + 上一轮发现编号清单（即 synthesis.md §6.1）。
-产出「必须修 / 建议」，Claude **逐条亲验**后直接修（最小改动），修完再组提示词发外审——别让外部额度花在编排器自己
-就能看出来的问题上，也让外审对着已自查过的版本。它和 G2 一样在真仓库里、用的是有写工具的 general-purpose subagent，
-**发出前后同样做双快照**（`git status --porcelain` + `git diff HEAD | codev_hash`），不一致即停下上报。
-发现编号 `r<N>-check-<两位序号>`，台账 agent 写 `check`（不写 `self`：
-G1 修掉的东西外审根本没见过，混进 `self` 会污染 `codev_stats` 里"外审比 Claude 多看出多少"的对比）。
-**G1 也要进调用账本**（9/11-9/25 发现台账里 302 条 `check` 发现，调用账本只有 15 行——G1 是每轮最大的一笔 Claude 开销却几乎隐形）：
-发出前 `CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"; codev_prepare_call check || exit 1; printf '%s' '<模型 id>' > "$CODEV_DIR/check-model"; date +%s > "$CODEV_DIR/check-t0"`；收到后把 subagent 最终回复 Write 进
-`$CODEV_DIR/codev-out-check.txt`，再在新的 Bash 调用里照 G2 的收尾片段做（把 `self` 换成 `check`、tokens 填该 subagent 的
-`subagent_tokens`）。
+产出「必须修 / 建议」，Claude **逐条亲验**后直接修（最小改动），修完再组提示词发外审——09-26 至 11-16 实测 G1 独自抓出 **238 条独家成立 P1（占全场 63.3%）**，
+别让外部额度花在编排器自己就能看出来的问题上。它在真仓库里跑，**发出前后同样做双快照**（`git status --porcelain` + `git diff HEAD | codev_hash`），不一致即停下上报。
+发现编号 `r<N>-check-<两位序号>`，台账 agent 写 `check`。
+**G1 提示词与结果都要落盘并进调用账本**（此前未写 `codev-prompt-check.txt` 导致 98% 的 `check` 行 `prompt_bytes=0` 且无提示词归档）：
+发出前先把发给 subagent 的提示词写入 `$CODEV_DIR/codev-prompt-check.txt`，并执行
+`CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"; codev_prepare_call check || exit 1; printf '%s' '<模型 id>' > "$CODEV_DIR/check-model"; date +%s > "$CODEV_DIR/check-t0"`；
+收到后把 subagent 最终回复 Write 进 `$CODEV_DIR/codev-out-check.txt`（若以 429/529 错误结束则写进 `codev-err-check.txt`），再在新的 Bash 调用里照下方 G2 收尾片段记账（把 `self` 换成 `check`、必填 `CODEV_TOKENS_check=<subagent_tokens>`，漏传或传 0 库会打印 `⚠️` 警告）。
 
-**G2. 自评（与外审并行）**：把发给**沙盒 agent 的那份模板提示词**（2B 是 review 模板：内联 diff + 两档结论；2F 是文档评审
-模板；2C 是 challenge 模板——**不是** codex 那份 gstack 指令，它没有 A/B 栏、进不了 0.5 回填）**去掉「工作副本」段**、
-前置只读声明，交给另一个 fresh subagent，标签 `self`，和外部 agent **同时**发出、同时收。它看到的版本与外审完全相同，
-结果才可比。
-它在真实仓库里跑，铁律要求真仓库里的非沙盒级 agent"串行 + 快照"——G2 能并行是因为同期在真仓库里的只有沙盒级只读的
-codex/gemini，快照差异可唯一归因到 self；快照要比两样，`git status --porcelain`（增删/状态）和 `git diff HEAD | codev_hash`
-（已是 ` M` 的文件再被改一行，porcelain 看不出来）；不一致即停下逐字上报（不自动回滚）。收尾让它走和外部 agent 一样的
-翻牌与账本：
+**G2. 自评（默认关闭；仅在外部主力限流缺席或用户点名时按需启用）**：
+09-26 至 11-16 期间每轮固定并发 G2 消耗了 1,509 万+ Claude Opus tokens，直接诱发 10-11 月主账号频繁撞 5 小时/周限额（429），而排在 G1 之后的 G2 仅贡献 8.2% 独家 P1。
+因此**常规轮次不再启动 G2 `self`**；仅在以下情况启用：
+① 外部主力（`codex`）处于 `quota`/`auth` 缺席、需要零外部额度的第二视角补位；② 外部全部失效时兜底；③ 用户显式点名 `--agents ...,self` 或要求看「Claude vs 外部」对比。
+启用时：把发给**沙盒 agent 的那份模板提示词**去掉「工作副本」段、前置只读声明，写入 `$CODEV_DIR/codev-prompt-self.txt`，交给 fresh subagent（标签 `self`），做前后双快照核对，收尾走同一套翻牌与账本：
 ```bash
 # 发出前（一次 Bash 调用）：提示词写到 $CODEV_DIR/codev-prompt-self.txt（账本"提示词字节"与 codev_archive 都靠它）；
 # 模型 id 与开始时间【落盘】——接收阶段是另一次 Bash 调用，export 与 CODEV_T0 都不会带过去，不落盘账本就记 unknown / 用时 0：
@@ -440,7 +412,7 @@ err 文件，token 照填（失败前已消耗），翻牌为 `⛔ 过载`、账
 
 - brainstorm / consult 不强制 G：Claude 的 v0 方案 / 收敛结论本身就是本 agent 的产出，再起一个 subagent 重复一遍收益低；
   想要"不带上下文的第二个 Claude 视角"时可按 G2 加一个 `self`。
-- `--auto` 每轮顺序：G1 自查 → 外审 + G2 自评（并行）→ 综合（0.4-0.6 → 矩阵/门禁）→ 回流 → `codev_archive` + `codev_commit_round`
+- `--auto` 每轮顺序：G1 自查 → 外审（仅按需加 G2 自评）→ 综合（0.4-0.6 → 矩阵/门禁）→ 回流 → `codev_archive` + `codev_commit_round`
   → 记录行 → 判停（synthesis.md §6.3）。
 - `codev_stats` 会把 `self` 和外部 agent 放在同一张表里比 P1 亲验成立率——这是"外审到底比 Claude 自己多看出多少"的直接数据。
 
@@ -572,11 +544,11 @@ err 文件，token 照填（失败前已消耗），翻牌为 `⛔ 过载`、账
    - 其它 agent 用 prompts.md 的 **review 模板**（含「工作副本」+「两档结论」段）+ `git diff "$BASE"`
      内容（经上面扫描后），走 `codev_bg_sandboxed`。**只内联 diff**，diff 之外的既有代码不必再手工摘录——
      让它们自己去沙盒里的 `./repo` 读。
-   - `self`（G2）拿**上一条那份 review 模板提示词**（内联 diff + 两档结论）去掉「工作副本」段、前置只读声明，交给 fresh
+   - 若按需启用了 `self`（G2），拿**上一条那份 review 模板提示词**（内联 diff + 两档结论）去掉「工作副本」段、前置只读声明，交给 fresh
      subagent——不是 codex 那份 gstack 指令。
 5. 运行时显示（D）→ 忠实呈现（E）→ **事实核查回填 + P1 亲验** → 综合（F）+ **PASS/FAIL 门禁**。
-6. 「Claude vs 外部 agent」对比与一致率（必做，数据来自 G2 的 `self`；本对话此前若还跑过 `/code-review`，把它的发现也并进 self 一侧）。
-7. 综合后 `codev_finding_add` 逐条记发现台账 + `codev_opinion_add` 逐个主体记意见与判断（通用机制 F）；
+6. 若本轮启用了 G2 `self`（或此前跑过 `/code-review`），附上「Claude vs 外部 agent」对比与一致率；未启用则标"本轮未启用 G2 `self`"。
+7. 综合后 `codev_finding_add` 逐条记发现台账（仅显式双判断者模式才额外调 `codev_opinion_add`，见通用机制 F）；
    询问用户是否让 Claude 修复被确认的问题（修复由 Claude 做）。
    修复后先按 `references/changelog.md` 记录每项实际变更，再走 `codev_commit_round <文件列表> …`：首参是
    【空格分隔的具体文件路径】，包含修复文件和对应日志文件，多文件就都列出来。
@@ -621,13 +593,12 @@ err 文件，token 照填（失败前已消耗），翻牌为 `⛔ 过载`、账
 4. secret 扫描：提示词文件（通用机制 B）+ **文档正文**（内联/路径引用都要，agent 会读它）：
    `grep -HainE '(api[_-]?key|secret|password|passwd|token|credential|-----BEGIN [A-Z ]*PRIVATE KEY-----|A(KIA|SIA)[0-9A-Z]{16})' "$DOC"; case $? in 0) echo "SCAN: 命中";; 1) echo "SCAN: 干净";; *) echo "SCAN: 出错，按命中处理";; esac`
    + 副本模式下按 2B 第 3 步扫母本。
-5. 并行发出（C，扫描通过后；**G2 自评同时发出**——同一份文档评审提示词去掉「工作副本」段交给 `self`）→ 运行时显示（D）→ 忠实呈现（E）→ 事实核查回填 + **P1 亲验** → 综合（F）：
+5. 并行发出（C，扫描通过后；若按需启用了 G2 自评，同一份文档评审提示词去掉「工作副本」段交给 `self` 同时发出）→ 运行时显示（D）→ 忠实呈现（E）→ 事实核查回填 + **P1 亲验** → 综合（F）：
    产出「与代码脱节清单（逐条 成立/不成立 + 依据）+ 方案风险 + 遗漏项 + 可否进入下一步」；
    记录本轮 **已核实 P1 数**，写进综合结尾（供 §6 收敛判据用）。
 6. 回流：Claude 把采纳项改进文档（受伤段落整段重写，不做补丁式 string-replace 堆叠），**对每个改过的概念
    全文 grep 同步**，版本号 +0.1；按 `references/changelog.md` 更新第 1 步定下的 `$CHANGELOG`，
-   然后 `codev_archive "$SLUG" N`（原文归档到 gitignored 的 `.superpowers/codev/`，不进 git；**等全部 agent 都 report 完再归档**——
-   先归档、后补 report `self` 会让同轮内容不同而被拒绝覆盖）+
+   然后 `codev_archive "$SLUG" N`（原文归档到 gitignored 的 `<主仓库根>/.superpowers/codev/`，worktree 下也自动落主仓库根避免删分支丢原文，且自动过滤上一轮未重跑 agent 的残留文件；**等本轮参与的 agent 都 report 完再归档**；末轮停止后补 G1 可用 `r<K>-post` 或 `r<K+1>-check` 归档）+
    `codev_commit_round "$DOC $CHANGELOG" N "<agent>(<模型>), …" <本轮已核实 P1> <上轮 P1> "<摘要>"
    "Co-Authored-By: …"`（**只提交显式列出的文件**、按整文件提交，工作树里用户的其它改动不碰；路径不能含空格；trailer 由库写）。
    **发出前先 `[ -n "$DOC" ] && [ -n "$CHANGELOG" ] || echo 变量没绑`**，提交后照 `暂存:` 那几行核对
@@ -641,7 +612,7 @@ err 文件，token 照填（失败前已消耗），翻牌为 `⛔ 过载`、账
 2. 选 agent（A）。G1 自查：先让 fresh-subagent 按自审模板第 1 轮变体过一遍对象，明显问题先修（修完对象才定稿，提示词才不陈旧）。
 3. 用 prompts.md 的 **challenge 模板**写提示词文件（先不发）：指令 agent "扮演对手，尽力找出会
    让它崩的输入、边界条件、并发/竞态、错误处理缺失、隐含假设"。secret 扫描（B：提示词文件 + 副本模式扫母本），通过后
-   并行发出（C），**G2 自评同时发出**（同一份 challenge 模板去掉「工作副本」段）。
+   并行发出（C；若按需启用了 G2 自评，同一份 challenge 模板去掉「工作副本」段同时发出）。
 4. 运行时显示（D）→ 忠实呈现（E）→ 综合（F）：汇成"攻击面清单"，标注哪些是真问题、哪些已被现有代码处理。
 5. 询问是否让 Claude 针对确认的漏洞补测试/加固。
 

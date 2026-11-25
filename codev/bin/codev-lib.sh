@@ -116,11 +116,16 @@ codev_run() {
 # codex 只认它自己的 `ERROR:` 行），不扫 codex 回显的提示词、源码和文件清单。
 codev_classify() {
   local agent="$1" rc="$2" out="$3" err="$4" osz=0 short="" errlines="" c=""
-  # 124 = timeout 发 TERM 后退出；137 = 子进程 trap 了 TERM、-k 补 KILL 后退出（timeout 自身也回 137）。
-  [ "$rc" = "124" ] || [ "$rc" = "137" ] && { echo timeout; return 0; }
   [ -s "$out" ] && osz=$(wc -c < "$out" | tr -d ' ')
-  [ "$osz" -gt 0 ] && [ "$osz" -lt 600 ] && short=$(cat "$out" 2>/dev/null)
   errlines=$(codev_err_lines "$err" "$agent")
+  # 124 = timeout 发 TERM 后退出；137 = 子进程 trap 了 TERM、-k 补 KILL 后退出（timeout 自身也回 137）。
+  # 特例：CLI 内部对 503/429 持续重试直到撞超时且无任何正文输出（如 gemini streamWithRetries 10 次 high demand 跑满 1800s），
+  # 根因是上游过载/限流而非提示词过大，归入 quota 免得误导调用方继续调高 CODEV_TIMEOUT 白等。
+  if [ "$rc" = "124" ] || [ "$rc" = "137" ]; then
+    if [ "$osz" -eq 0 ] && [ "$(codev_match_class "$errlines" err)" = quota ]; then echo quota; return 0; fi
+    echo timeout; return 0
+  fi
+  [ "$osz" -gt 0 ] && [ "$osz" -lt 600 ] && short=$(cat "$out" 2>/dev/null)
   # ① 很短的 stdout 本身就是错误串（qoderclicn 额度、某些 CLI 把登录提示打到 stdout）→ 按其类别。
   #    但【像评审结论的短回复】不走这条：consult/quick 模式下 "LGTM. No P1. The 401 handling is correct."
   #    也不到 600 字节，光靠额度/鉴权关键词会把有效评审判成 auth/quota 丢掉，还进账本记它一次失败。
@@ -155,9 +160,16 @@ codev_classify() {
     if [ "$rc" != "0" ] || [ -n "$errlines" ]; then echo error; else echo empty; fi
     return 0
   fi
-  # ③ stdout 有正文：即使 stderr 有额度错误也算 ok（正文可能只是被截断——codev_report 会附警告让人核对），
+  # ③ stdout 有内容但进程非零退出：kimi / grok 等会在工具调用前先向 stdout 吐一句开场白（如 "• 我先读 spec 全文…"），
+  #    中途撞 429/403 用量上限或鉴权失败向 stderr 报错并以 rc≠0 退出。只要 stdout 尚未产出评审结论标记，优先按 stderr 错误行归类。
+  if [ "$rc" != "0" ]; then
+    if ! grep -qE '(^|[^A-Za-z])(PASS|FAIL|LGTM|P[123])([^A-Za-z]|$)|✔|结论|发现|^#' "$out" 2>/dev/null; then
+      c=$(codev_match_class "$errlines" err); [ -n "$c" ] && { echo "$c"; return 0; }
+    fi
+    echo error; return 0
+  fi
+  # ④ stdout 有正文且 rc=0：即使 stderr 有额度错误也算 ok（正文可能只是被截断——codev_report 会附警告让人核对），
   #    不能把已经产出的评审整份作废。
-  [ "$rc" != "0" ] && { echo error; return 0; }
   echo ok
 }
 
@@ -201,7 +213,7 @@ codev_err_lines() {
   if [ "$agent" = codex ]; then
     pat='^ERROR:[[:space:]]|^[[:space:]]*\[?API Error:?[[:space:]]'
   else
-    pat='^[[:space:]]*(ERROR|Error|error|Err|错误|FATAL|fatal|panic)[:：[:space:]]|^[[:space:]]*\[?API Error:?[[:space:]]|^[[:space:]]*\{"error":|^[[:space:]]*[45][0-9]{2}( [^[:space:]]|$)|^[[:space:]]*status: [45][0-9]{2}([^0-9]|$)|context canceled[[:space:]]*$|[Mm]ax turns \([0-9]+\) exceeded'
+    pat='^[[:space:]]*(ERROR|Error|error|Err|错误|FATAL|fatal|panic)[:：[:space:]]|^[[:space:]]*\[?API Error:?[[:space:]]|^[[:space:]]*Attempt [0-9]+ failed:[[:space:]]|^[[:space:]]*\{"error":|^[[:space:]]*[45][0-9]{2}( [^[:space:]]|$)|^[[:space:]]*status: [45][0-9]{2}([^0-9]|$)|context canceled[[:space:]]*$|[Mm]ax turns \([0-9]+\) exceeded'
   fi
   grep -aE "$pat" "$err" 2>/dev/null | tail -n 6
 }
@@ -364,16 +376,19 @@ codev_cost() {
   codev_metric "$agent" cost
 }
 
-# codev_reset_note <text> — 从额度/限流错误串里抽重置时间："将在 X 重置" / "try again at X" / "resets at X"。
+# codev_reset_note <text> — 从额度/限流错误串里抽重置时间："将在 X 重置" / "try again at X" / "resets (at) X" / "current X window ends"。
 codev_reset_note() {
   local t="$1" r=""
   r=$(printf '%s' "$t" | sed -nE 's/.*将在 ?(.+) ?重置.*/\1/p' | head -n 1 | sed 's/[ ，,.。]*$//')
   [ -z "$r" ] && r=$(printf '%s' "$t" | sed -nE 's/.*(try again|resets?|available) (at|after|in) ([^.。,，]+).*/\3/p' | head -n 1)
+  [ -z "$r" ] && r=$(printf '%s' "$t" | sed -nE 's/.*resets? ([0-9][^·.。,，]*).*/\1/p' | head -n 1 | sed -E 's/[[:space:]]*\((error type|request id|HTTP ).*//; s/[[:space:]]*$//')
+  [ -z "$r" ] && r=$(printf '%s' "$t" | sed -nE 's/.*reset when the (current [^·.。,，]+).*/\1/ip' | head -n 1 | sed 's/[[:space:]]*$//')
   [ -n "$r" ] && printf '重置 %s' "$r"
   return 0
 }
 
 # codev_tsv_append <file> <fields...> — 在独占文件锁内写完整一行；字段通过 stdin 传递，长备注不受 argv 限制。
+# 非法 UTF-8 字节（如 bash 全角括号紧贴变量展开留下的残字节 \xbc\x89）统一替换为 U+FFFD，防止污染 TSV 被当二进制文件拒读。
 # Python/fcntl 不可用时明确失败，不退回可能交错的逐字段写入。所有三个账本共用此入口。
 codev_tsv_append() {
   local dest="$1"; shift
@@ -381,8 +396,11 @@ codev_tsv_append() {
   printf '%s\0' "$@" | python3 -c '
 import os, sys, fcntl
 dest = sys.argv[1]
-fields = sys.stdin.buffer.read().split(b"\0")[:-1]
-row = b"\t".join(f.replace(b"\t", b" ").replace(b"\r", b" ").replace(b"\n", b" ") for f in fields) + b"\n"
+fields = [
+    f.decode("utf-8", errors="replace").replace("\t", " ").replace("\r", " ").replace("\n", " ").encode("utf-8")
+    for f in sys.stdin.buffer.read().split(b"\0")[:-1]
+]
+row = b"\t".join(fields) + b"\n"
 fd = None
 try:
     os.makedirs(os.path.dirname(dest) or ".", exist_ok=True)
@@ -685,10 +703,16 @@ codev_round_trend() {
     END {
       if (max==0) { printf "（%s / %s 在发现台账里没有任何轮次）\n", r, d; exit 0 }
       printf "轮次趋势（%s / %s）：\n", r, d
-      for (i=1; i<=max; i++) if (i in n) printf "  r%-3d 发现 %3d ｜ 声称 P1 %2d ｜ 亲验成立 P1 %2d ｜ %s\n", i, n[i], p1[i]+0, ok[i]+0, ag[i]
+      for (i=1; i<=max; i++) {
+        if (i in n) {
+          printf "  r%-3d 发现 %3d ｜ 声称 P1 %2d ｜ 亲验成立 P1 %2d ｜ %s\n", i, n[i], p1[i]+0, ok[i]+0, ag[i]
+          if (i>=3 && (i-1 in n) && (ok[i]+0) > (ok[i-1]+0)) rebound=1
+        }
+      }
       printf "  累计 %d 轮", max
       if (max>=5) printf "——已到 synthesis.md §6 的第 5 轮上限：先和用户看是不是范围本身有问题，别靠加轮次磨"
       printf "\n"
+      if (rebound || (max>=4 && (ok[max]+0)>=3)) printf "  ⚠️ 检测到第 3 轮起 P1 反弹或多轮未收敛：建议按章节冻结已收敛段落或与用户收窄范围，勿继续整篇重扫\n"
     }' "$snapshot"); then rc=0; else rc=$?; fi
   rm -f "$snapshot"
   return "$rc"
@@ -912,42 +936,116 @@ codev_prev_round_commit() {
   git log --format=%H -E --grep="^Codev-Round: r?0*$prev\$" -- "$f" 2>/dev/null | head -n 1
 }
 
-# codev_archive <slug> <round> — 把本会话的 prompt/out/err/metrics 归档到 <仓库根>/.superpowers/codev/<slug>/r<N>/。
+# codev_archive <slug> <round> — 把本会话本轮的 prompt/out/err/metrics 归档到 <主仓库根>/.superpowers/codev/<slug>/<rdir>/。
 # 会话目录 24h 后被 GC，归档让"第 3 轮 codex 当时原话是什么"仍可查；目录用 common gitdir 的 info/exclude
-# 保证不入库（本地生效、不改仓库的 .gitignore）。评审原文不进 git：几十 KB × 多家 × 多轮会堆满仓库。
+# 保证不入库（本地生效、不改仓库的 .gitignore）；linked worktree 下统一落到主仓库根，避免删 worktree 时丢失归档。
+# 支持规范数字轮次（3 / r3 / 03 → r3）及受控阶段标签（r4-check / r4-post / challenge）；同一会话多轮复用 CODEV_DIR 时，
+# 自动过滤掉上一轮已归档且本轮未重新准备/未改动的陈旧 agent 文件，避免跨轮污染。
 codev_archive() {
   [ $# -eq 2 ] || { echo "用法: codev_archive slug round" >&2; return 1; }
-  local slug="$1" round root gitdir dest f files stage
-  # 与三个账本同口径：3 / r3 / 03 都归到 r3 目录；其它拒收。
-  round=$(codev_key_round "$2" "⚠️ codev_archive") || return 1
+  local slug="$1" raw_r="$2" round="" suffix="" rdir="" root gitdir aroot dest f files stage state_file
+  case "$raw_r" in
+    challenge) rdir="challenge" ;;
+    *-check)   round=$(codev_key_round "${raw_r%-check}" "⚠️ codev_archive") || return 1; rdir="r${round}-check" ;;
+    *-post)    round=$(codev_key_round "${raw_r%-post}" "⚠️ codev_archive") || return 1; rdir="r${round}-post" ;;
+    *)         round=$(codev_key_round "$raw_r" "⚠️ codev_archive") || return 1; rdir="r${round}" ;;
+  esac
   root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "⚠️ 非 git 仓库，跳过归档" >&2; return 1; }
   # 不能硬写 $root/.git：worktree / submodule 里 .git 是【文件】，mkdir 会失败，exclude 就写不进去。
   # 要的是 common dir 而不是 --absolute-git-dir：linked worktree 的 info/exclude 只认共享 gitdir，
   # 写进 .git/worktrees/<name>/info/exclude 是不生效的（实测 check-ignore 仍为 NOT）。
+  # 同时在 linked worktree 下把归档目录收敛到共享 gitdir 对应的主仓库根（${gitdir%/.git}），防止删 worktree 丢失历史。
   gitdir=$(git -C "$root" rev-parse --git-common-dir 2>/dev/null)
   case "$gitdir" in ''|/*) ;; *) gitdir="$root/$gitdir";; esac
+  gitdir=$(cd "$gitdir" 2>/dev/null && pwd -P) || gitdir=""
+  aroot=$(cd "$root" 2>/dev/null && pwd -P) || aroot="$root"
+  if [ -n "$gitdir" ] && [ "$(basename "$gitdir")" = ".git" ] && [ -d "${gitdir%/.git}" ]; then
+    aroot="${gitdir%/.git}"
+  fi
   slug=$(printf '%s' "$slug" | tr -c 'A-Za-z0-9._-' '-')
   case "$slug" in ''|.|..) echo "⚠️ 归档 slug 无效" >&2; return 1;; esac
-  dest="$root/.superpowers/codev/$slug/r$round"
+  dest="$aroot/.superpowers/codev/$slug/$rdir"
   command -v python3 >/dev/null 2>&1 || { echo "⚠️ 原子发布归档需要 python3" >&2; return 1; }
   mkdir -p "${dest%/*}" || return 1
-  stage=$(mktemp -d "${dest%/*}/.r$round.XXXXXX") || return 1
-  if ! git -C "$root" check-ignore -q ".superpowers/codev/$slug/r$round/x" 2>/dev/null; then
+  stage=$(mktemp -d "${dest%/*}/.${rdir}.XXXXXX") || return 1
+  if ! git -C "$root" check-ignore -q ".superpowers/codev/$slug/$rdir/x" 2>/dev/null; then
     [ -n "$gitdir" ] && mkdir -p "$gitdir/info" && printf '.superpowers/\n' >> "$gitdir/info/exclude"
   fi
-  # 用 find 而不是 for f in "$CODEV_DIR"/xxx-*：zsh 默认 NOMATCH，glob 匹配不到文件时直接报错终止函数
-  # （只有 metrics 缺失就整个归档失败）。find 还顺带能扛住路径里的空格。
+  # 用 find 枚举并按 (aroot, slug) 过滤跨轮残留文件：多轮复用 CODEV_DIR 时，r1 跑过、r2 未参与的 agent 文件仍留在目录里；
+  # 若其全部关联文件与调用序号同上一轮归档时完全一致，说明本轮未重跑，不拷进新轮次（同轮幂等重复调用仍使用同一基线）。
   files=$(mktemp "$CODEV_DIR/codev-archive.XXXXXX") || { rmdir "$stage"; return 1; }
-  if ! find "$CODEV_DIR" -maxdepth 1 -type f \( -name 'codev-prompt-*.txt' -o -name 'codev-out-*.txt' \
-    -o -name 'codev-err-*.txt' -o -name 'codev-metrics-*.json' -o -name 'codev-result-*.json' \) -print0 > "$files"; then
+  state_file="$CODEV_DIR/.codev-archive-state.json"
+  if ! python3 - "$CODEV_DIR" "$state_file" "$aroot" "$slug" "$rdir" "select" > "$files" <<'CODEV_ARCHIVE_PY'
+import glob, hashlib, json, os, re, sys
+cdir, sfile, aroot, slug, rdir, mode = sys.argv[1:]
+scope = aroot + "\n" + slug
+pat = re.compile(r"^codev-(prompt|out|err|metrics|result)-(.+)\.(txt|json)$")
+by_agent = {}
+all_files = []
+for name in sorted(os.listdir(cdir)):
+    m = pat.match(name)
+    if not m:
+        continue
+    fp = os.path.join(cdir, name)
+    if os.path.islink(fp) or not os.path.isfile(fp):
+        continue
+    ag = m.group(2)
+    by_agent.setdefault(ag, []).append((name, fp))
+    all_files.append((ag, name, fp))
+
+def agent_sig(ag, items):
+    h = hashlib.sha256()
+    prep = os.path.join(cdir, f".codev-prep-{ag}")
+    if os.path.isfile(prep):
+        with open(prep, "rb") as f:
+            h.update(b"PREP:" + f.read() + b"\0")
+    for name, fp in items:
+        with open(fp, "rb") as f:
+            d = hashlib.sha256(f.read()).hexdigest()
+        h.update(f"{name}:{d}\0".encode("utf-8"))
+    return h.hexdigest()
+
+cur_sigs = {ag: agent_sig(ag, items) for ag, items in by_agent.items()}
+state = {}
+if os.path.isfile(sfile):
+    try:
+        with open(sfile, encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:
+        state = {}
+
+rec = state.get(scope)
+if rec is None:
+    baseline = {}
+elif rec.get("cur_round") == rdir:
+    baseline = rec.get("prev_sigs", {})
+else:
+    baseline = rec.get("last_sigs", {})
+
+selected_agents = {ag for ag, sig in cur_sigs.items() if baseline.get(ag) != sig}
+# 若存在新轮次变更，只归档本轮变更过的 agent；若没有任何文件则输出空。
+# 若同对象跨轮调用但没有任何 agent 较上一轮发生变化，拒绝把旧文件原封不动拷成新轮次。
+if rec is not None and rec.get("cur_round") != rdir and cur_sigs and not selected_agents:
+    sys.stderr.write(f"⚠️ {slug}/{rdir} 没有任何较 {rec.get('cur_round')} 更新的 agent 输出，拒绝把旧文件重复归档\n")
+    sys.exit(2)
+
+out = sys.stdout.buffer
+for ag, name, fp in all_files:
+    if ag in selected_agents:
+        out.write(fp.encode("utf-8") + b"\0")
+CODEV_ARCHIVE_PY
+  then
     rm -f "$files"; rmdir "$stage"; return 1
   fi
-  while IFS= read -r -d '' f; do
-    if ! cp -- "$f" "$stage/"; then
-      echo "⚠️ 归档复制失败，未发布：$dest" >&2
-      rm -f "$files"; rm -rf "$stage"; return 1
-    fi
-  done < "$files"
+  if ! (
+    trap '' TTOU TTIN 2>/dev/null
+    while IFS= read -r -d '' f; do
+      cp -- "$f" "$stage/" || exit 1
+    done < "$files"
+  ); then
+    echo "⚠️ 归档复制失败，未发布：$dest" >&2
+    rm -f "$files"; rm -rf "$stage"; return 1
+  fi
   rm -f "$files"
   # rename 不会把目录移入已存在的目录；已发布的非空轮次只能幂等复用，不能覆盖历史。
   if ! python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$stage" "$dest" 2>/dev/null; then
@@ -957,8 +1055,42 @@ codev_archive() {
     fi
     rm -rf "$stage"
   fi
+  # 发布成功后记录本轮归档快照基线，供同对象后续轮次识别未参与 agent 的残留文件。
+  python3 - "$CODEV_DIR" "$state_file" "$aroot" "$slug" "$rdir" <<'CODEV_ARCHIVE_COMMIT_PY' 2>/dev/null || true
+import hashlib, json, os, re, sys
+cdir, sfile, aroot, slug, rdir = sys.argv[1:]
+scope = aroot + "\n" + slug
+pat = re.compile(r"^codev-(prompt|out|err|metrics|result)-(.+)\.(txt|json)$")
+by_agent = {}
+for name in sorted(os.listdir(cdir)):
+    m = pat.match(name)
+    if not m: continue
+    fp = os.path.join(cdir, name)
+    if os.path.islink(fp) or not os.path.isfile(fp): continue
+    by_agent.setdefault(m.group(2), []).append((name, fp))
+cur_sigs = {}
+for ag, items in by_agent.items():
+    h = hashlib.sha256()
+    prep = os.path.join(cdir, f".codev-prep-{ag}")
+    if os.path.isfile(prep):
+        with open(prep, "rb") as f: h.update(b"PREP:" + f.read() + b"\0")
+    for name, fp in items:
+        with open(fp, "rb") as f: d = hashlib.sha256(f.read()).hexdigest()
+        h.update(f"{name}:{d}\0".encode("utf-8"))
+    cur_sigs[ag] = h.hexdigest()
+state = {}
+if os.path.isfile(sfile):
+    try:
+        with open(sfile, encoding="utf-8") as f: state = json.load(f)
+    except Exception: state = {}
+rec = state.get(scope)
+prev_sigs = {} if rec is None else (rec.get("prev_sigs", {}) if rec.get("cur_round") == rdir else rec.get("last_sigs", {}))
+state[scope] = {"cur_round": rdir, "prev_sigs": prev_sigs, "last_sigs": cur_sigs}
+with open(sfile, "w", encoding="utf-8") as f:
+    json.dump(state, f)
+CODEV_ARCHIVE_COMMIT_PY
   # 只有真的忽略掉了才这么说——评审原文含仓库 diff，被误 `git add -A` 进仓库比不归档更糟。
-  if git -C "$root" check-ignore -q ".superpowers/codev/$slug/r$round/x" 2>/dev/null; then
+  if git -C "$root" check-ignore -q ".superpowers/codev/$slug/$rdir/x" 2>/dev/null; then
     echo "已归档到 ${dest}（已被 git 忽略）"
   else
     echo "已归档到 ${dest}（⚠️ 未能写进 git 忽略，请勿 git add -A，自行确认它不进仓库）"
@@ -1009,6 +1141,9 @@ codev_report() {
   case "$cls" in
     ok)      printf '✔ %s 完成 exit=0%s\n' "$agent" "$extra"
              [ -n "$lines" ] && { printf '  ⚠️ 但 stderr 含错误行（输出可能被截断，核对正文是否完整）:\n'; printf '%s\n' "$lines" | sed 's/^/  /'; }
+             if [ "$agent" = self ] || [ "$agent" = check ]; then
+               [ -z "$tk" ] && printf '  ⚠️ 未传有效 CODEV_TOKENS_%s（或为 0），本次子 agent 用量未计入账本\n' "$agent"
+             fi
              if [ -s "$CODEV_DIR/codev-degraded-$agent" ]; then
                printf '  ⚠️ 该 agent 没有代码视野（%s），结论只基于提示词文本——按"无代码视野"降置信，B 栏假设别当已查证\n' "$(cat "$CODEV_DIR/codev-degraded-$agent" 2>/dev/null)"
                note="退化:无代码视野"
@@ -1033,6 +1168,14 @@ codev_report() {
   if [ "$cls" = quota ]; then
     note=$(codev_reset_note "$lines
 $( [ -s "$out" ] && [ "$(wc -c < "$out" | tr -d ' ')" -lt 600 ] && cat "$out" )")
+    if [ "$rc" = "124" ] || [ "$rc" = "137" ]; then
+      note="${note:+$note; }超时前持续过载/限流"
+    fi
+  fi
+  local to_lim=1800
+  case "${CODEV_TIMEOUT:-}" in ''|*[!0-9]*) ;; *) [ "${#CODEV_TIMEOUT}" -le 9 ] && [ "$CODEV_TIMEOUT" -gt 1800 ] && to_lim="$CODEV_TIMEOUT" ;; esac
+  if [ -n "$secs" ] && [ "$secs" -gt $((to_lim * 2)) ]; then
+    note="${note:+$note; }跨时段恢复"
   fi
   codev_ledger_append "$agent" "$cls" "$rc" "${secs:-0}" "$note"
   case "$agent" in self|check) rm -f "$CODEV_DIR/codev-call-$agent";; esac   # 消费调用戳：同一份文件不能再记第二次
@@ -1095,17 +1238,19 @@ codev_master_path() {
   base=$(git rev-parse --verify HEAD 2>/dev/null) || base=$(git hash-object -t tree /dev/null) || return 1
   # 空仓库以空树为基线；未跟踪文件带路径和字节长度，避免 ab+c 与 a+bc 拼接碰撞。
   # pipefail 只在子 shell 生效；上游读取或哈希失败都不得产生可复用的签名。
+  # zsh 的 builtin read 在带 -d 时即使读管道也会对控制终端 SHTTY 调 tcsetattr，在 timeout 新进程组或后台下触发 SIGTTOU/SIGTTIN 挂起；
+  # 且 zsh 每次 fork 子 shell 会重置父级 trap，故必须在执行 read 的当前管道进程内设 trap '' TTOU TTIN（不外泄给调用方）。
   sig=$( ( set -o pipefail
     ( cd "$root" || exit 1
       git status --porcelain --untracked-files=all || exit 1
       git diff "$base" --binary --no-color --no-ext-diff --no-textconv || exit 1
-      git ls-files --others --exclude-standard -z | while IFS= read -r -d '' f; do
+      git ls-files --others --exclude-standard -z | { trap '' TTOU TTIN 2>/dev/null; while IFS= read -r -d '' f; do
         if [ -f "$f" ] && [ ! -L "$f" ]; then
           size=$(wc -c < "$f") || exit 1
           printf '\0%s\0%s\0' "$f" "$size"
           cat -- "$f" || exit 1
         fi
-      done
+      done; }
     ) | codev_hash
   ) 2>/dev/null ) || { echo "⚠️ 工作区内容读取或哈希失败，退回 text 模式" >&2; return 1; }
   h=$(printf '%s' "$root|$base|$sig" | codev_hash) || return 1
@@ -1201,6 +1346,7 @@ codev_repo_master() {
   # .partial 带持锁者 pid：builder 之间绝不共用同一个半成品目录，回收陈旧锁的人也不需要碰别人的。
   local rc=0 part="$CODEV_MASTER.partial.$me"
   (
+    trap '' TTOU TTIN 2>/dev/null
     root=$(git rev-parse --show-toplevel 2>/dev/null) || exit 1
     [ -n "$root" ] || exit 1
     # 清掉【死掉的】builder 留下的 .partial.<pid>（被杀的前台超时/Ctrl-C）；活着的（pid 还在）不碰。
@@ -1243,7 +1389,7 @@ codev_repo_master() {
     # 故只能在管道里先筛。-e 对 broken symlink 为假，补 -L 保住它（symlink 稍后统一 -delete）。
     ( set -o pipefail 2>/dev/null   # 让左段 git/tar 的失败也能传出去，不被右段 tar -xf 的 0 掩盖
       cd "$root" && { git ls-files -z; git ls-files --others --exclude-standard -z; } \
-        | { while IFS= read -r -d '' f; do
+        | { trap '' TTOU TTIN 2>/dev/null; while IFS= read -r -d '' f; do
               { [ -e "$f" ] || [ -L "$f" ]; } || continue
               case "$f" in .git|.git/*|*/.git|*/.git/*) continue;; esac
               # 目录项（只可能是 submodule 挂载点，ls-files 对普通目录不输出）直通：过滤只挡【文件】，
@@ -1512,7 +1658,8 @@ codev_prepare_call() {
     umask 077
     : > "$out" && : > "$err" && chmod 600 "$out" "$err" &&
     rm -f "$CODEV_DIR/codev-metrics-$agent.json" "$CODEV_DIR/codev-result-$agent.json" "$out.unwrap" "$CODEV_DIR/codev-degraded-$agent" &&
-    date +%s > "$CODEV_DIR/codev-call-$agent"
+    date +%s > "$CODEV_DIR/codev-call-$agent" &&
+    printf '%s:%s\n' "$(date +%s)" "$$" >> "$CODEV_DIR/.codev-prep-$agent"
   ) || { echo "⚠️ 无法准备 $agent 的输出/计量文件，未启动调用" >&2; return 1; }
 }
 
@@ -1632,27 +1779,31 @@ codev_sbox_gc() {
   # 会把一个路径拆成多个删除目标（如 `/tmp/work dir/codev-sbox.x` → 试图删 `/tmp/work`）。
   # （注：命令替换在 bash 和 zsh 下【都会】词拆分，这不是 zsh 特有问题——别被"zsh 不拆分"
   #   的说法误导，那条只适用于未加引号的【变量】展开。）
-  while IFS= read -r -d '' d; do
-    case "$current/" in "$d/"*) continue;; esac
-    # owner 还活着就不删（7 天内）：60 分钟只是"多半已死"的启发，不是证明（见 codev_bg_sandboxed 写标记处的注释）。
-    o=$(cat "$d/.codev-owner" 2>/dev/null)
-    # pid 会被复用：owner 早死、pid 落到别的长命进程头上，沙盒就永远"活着"。超过 7 天不管 pid 一律删（CODEV_TIMEOUT 上限 50 分钟）。
-    if [ -z "$(find "$d" -maxdepth 0 -mmin +10080 2>/dev/null)" ]; then
-      case "$o" in *[!0-9]*|'') ;; *) kill -0 "$o" 2>/dev/null && continue;; esac
-    fi
-    chmod -R u+w "$d" 2>/dev/null; rm -rf "$d" 2>/dev/null && n=$((n+1))
-  done < <(find "$t" -maxdepth 1 -type d -name 'codev-sbox.*' -mmin +60 -print0 2>/dev/null)
-  # 会话目录（含母本，可能几十 MB）用 24 小时这档兜底：够长，不会撞上"用户慢慢看输出"或并发 run；
-  # 且显式跳过【本次会话】自己的目录。
-  # 会话目录没有单一持有者 pid（编排器每次 Bash 调用都是新 shell），用【活动时间】判活：目录里任一文件 24 小时内
-  # 被写过（新的 out/err/metrics/提示词）就还在用，不删——目录本身的 mtime 只在增删条目时变，不够。
-  while IFS= read -r -d '' d; do
-    # 按物理路径比较，并保护包含当前会话的父目录，兼容 /var、/tmp 别名及尾斜杠。
-    case "$current/" in "$d/"*) continue;; esac
-    [ -n "$(find "$d" -type f -mmin -1440 2>/dev/null | head -1)" ] && continue
-    chmod -R u+w "$d" 2>/dev/null; rm -rf "$d" 2>/dev/null && n=$((n+1))
-  done < <(find "$t" -maxdepth 1 -type d -name 'codev.*' -mmin +1440 -print0 2>/dev/null)
-  [ "$n" -gt 0 ] && echo "已清理 $n 个残留沙盒/会话目录（沙盒超 60 分钟、会话目录超 24 小时）"
+  (
+    trap '' TTOU TTIN 2>/dev/null
+    while IFS= read -r -d '' d; do
+      case "$current/" in "$d/"*) continue;; esac
+      # owner 还活着就不删（7 天内）：60 分钟只是"多半已死"的启发，不是证明（见 codev_bg_sandboxed 写标记处的注释）。
+      o=$(cat "$d/.codev-owner" 2>/dev/null)
+      # pid 会被复用：owner 早死、pid 落到别的长命进程头上，沙盒就永远"活着"。超过 7 天不管 pid 一律删（CODEV_TIMEOUT 上限 50 分钟）。
+      if [ -z "$(find "$d" -maxdepth 0 -mmin +10080 2>/dev/null)" ]; then
+        case "$o" in *[!0-9]*|'') ;; *) kill -0 "$o" 2>/dev/null && continue;; esac
+      fi
+      chmod -R u+w "$d" 2>/dev/null; rm -rf "$d" 2>/dev/null && n=$((n+1))
+    done < <(find "$t" -maxdepth 1 -type d -name 'codev-sbox.*' -mmin +60 -print0 2>/dev/null)
+    # 会话目录（含母本，可能几十 MB）用 24 小时这档兜底：够长，不会撞上"用户慢慢看输出"或并发 run；
+    # 且显式跳过【本次会话】自己的目录。
+    # 会话目录没有单一持有者 pid（编排器每次 Bash 调用都是新 shell），用【活动时间】判活：目录里任一文件 24 小时内
+    # 被写过（新的 out/err/metrics/提示词）就还在用，不删——目录本身的 mtime 只在增删条目时变，不够。
+    while IFS= read -r -d '' d; do
+      # 按物理路径比较，并保护包含当前会话的父目录，兼容 /var、/tmp 别名及尾斜杠。
+      case "$current/" in "$d/"*) continue;; esac
+      [ -n "$(find "$d" -type f -mmin -1440 2>/dev/null | head -1)" ] && continue
+      chmod -R u+w "$d" 2>/dev/null; rm -rf "$d" 2>/dev/null && n=$((n+1))
+    done < <(find "$t" -maxdepth 1 -type d -name 'codev.*' -mmin +1440 -print0 2>/dev/null)
+    [ "$n" -gt 0 ] && echo "已清理 $n 个残留沙盒/会话目录（沙盒超 60 分钟、会话目录超 24 小时）"
+    exit 0
+  )
   return 0
 }
 

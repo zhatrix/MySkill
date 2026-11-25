@@ -4,7 +4,7 @@
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
 # 当前是哪个 shell 在跑测试：子测试要用同一个 shell 起子进程，zsh 跑的时候才真的验到 zsh 路径
-if [ -n "${ZSH_VERSION:-}" ]; then TEST_SH=zsh; else TEST_SH=bash; fi
+if [ -n "${ZSH_VERSION:-}" ]; then TEST_SH=zsh; setopt NO_BG_NICE 2>/dev/null || true; else TEST_SH=bash; fi
 LIB="$HERE/../bin/codev-lib.sh"
 export LIB0="$LIB"
 export CODEV_DIR=$(mktemp -d -t codevtest.XXXXXX)
@@ -1311,6 +1311,91 @@ r=$(codev_bg_native gemini sh -c 'echo SHOULD-NOT-RUN' --approval-mode yolo 2>&1
 case "$r" in *"⛔ gemini 未启动"*"放行类参数"*) ok "native：gemini yolo → ⛔ 未启动";; *) bad "native 未拦 yolo" "$r";; esac
 [ "$(wc -l < "$CODEV_LEDGER" | tr -d ' ')" = "$n0" ] && ok "被拦的调用不写账本" || bad "被拦的调用写了账本"
 [ -s "$CODEV_DIR/codev-out-gemini.txt" ] && bad "被拦后留下输出" || ok "被拦后输出文件为空"
+
+echo "48. 2026-11-25 两月使用审计回流：开场白后限流、超时过载、Claude 重置时间、UTF-8 清洗、归档防串轮与 worktree 落主仓、子 agent 计量告警"
+# 48a kimi/grok 先吐开场白到 stdout、中途撞限流以 rc=1 退出 → quota（而非 error）；gemini 持续 503 撞超时且零正文 → quota
+mk kimi "• 我先读 spec 全文和核实清单涉及的代码文件。
+" "error: failed to run prompt: provider.auth_error: 403 You've reached your 5-hour usage limit. Your quota will reset when the current 5-hour window ends."
+r=$(report kimi 1)
+case "$r" in *"⛔ kimi 额度"*5-hour*) ok "kimi 开场白 + stderr 限流 rc=1 → ⛔ quota";; *) bad "kimi 开场白限流漏判" "$r";; esac
+case "$(tail -n1 "$CODEV_LEDGER" | cut -f5,12)" in "quota	重置 current 5-hour window ends") ok "kimi 5h 窗口写入账本备注";; *) bad "kimi 备注错" "$(tail -n1 "$CODEV_LEDGER")";; esac
+mk grok "我先按核实清单把 spec 和对应后端实现对上，再只针对和 v0 不一致或没覆盖的地方给出挑战。" "Error: You’ve reached your free Grok Build usage limit for now."
+[ "$(codev_classify grok 1 "$CODEV_DIR/codev-out-grok.txt" "$CODEV_DIR/codev-err-grok.txt")" = quota ] && ok "grok 开场白 + stderr 限流 rc=1 → quota" || bad "grok 开场白限流漏判"
+# 若已有评审结论标记且 rc=1，仍保留 error 不误判
+mk kimi "## A. 已查证
+- P1 auth.py:12" "error: unexpected EOF"
+[ "$(codev_classify kimi 1 "$CODEV_DIR/codev-out-kimi.txt" "$CODEV_DIR/codev-err-kimi.txt")" = error ] && ok "已有评审结论但 rc=1 → 仍为 error" || bad "有结论 rc=1 分类错"
+# gemini 内部重试 10 次 high demand 直至撞 124 超时且零正文 → quota + 备注超时前持续过载
+mk gemini "" "    at async GeminiClient.processTurn (file:///x.js:1:1)
+Attempt 10 failed: This model is currently experiencing high demand. Spikes in demand are usually temporary. Please try again later.. Max attempts reached"
+r=$(report gemini 124)
+case "$r" in *"⛔ gemini 额度"*"high demand"*) ok "gemini 503 重试撞 124 超时 → ⛔ quota";; *) bad "gemini 超时过载未归 quota" "$r";; esac
+case "$(tail -n1 "$CODEV_LEDGER" | cut -f5,12)" in "quota	"*"超时前持续过载/限流"*) ok "账本备注标明超时前持续过载";; *) bad "超时过载备注缺失" "$(tail -n1 "$CODEV_LEDGER")";; esac
+# 普通无过载的 124 仍是 timeout
+mk gemini "" "Error: socket hang up"
+[ "$(codev_classify gemini 124 "$CODEV_DIR/codev-out-gemini.txt" "$CODEV_DIR/codev-err-gemini.txt")" = timeout ] && ok "非限流的 124 仍为 timeout" || bad "普通超时误判"
+
+# 48b Claude Code 无 at 的 resets <time> 重置时间提取 + 跨时段恢复备注
+codev_prepare_call self >/dev/null
+: > "$CODEV_DIR/codev-out-self.txt"
+printf '%s\n' "API Error: Request rejected (429) · Claude Code: You've hit your 5-hour limit · resets 12:10am (Asia/Taipei) (error type rate_limit, HTTP 429)" > "$CODEV_DIR/codev-err-self.txt"
+CODEV_T0=$(( $(date +%s) - 18000 )) report self 1 >/dev/null
+case "$(tail -n1 "$CODEV_LEDGER" | cut -f5,12)" in "quota	重置 12:10am (Asia/Taipei); 跨时段恢复") ok "Claude 无 at 的 resets 时间与跨时段恢复均写入备注";; *) bad "Claude 重置时间或跨时段备注错" "$(tail -n1 "$CODEV_LEDGER")";; esac
+
+# 48c codev_tsv_append 非法 UTF-8 字节清洗（复现 10/31 全角右括号吞首字节残留 \xbc\x89）
+export CODEV_OPINIONS="$CODEV_DIR/utf8-opinions.tsv"
+bad_bytes=$(printf '见 spec 回流（\xbc\x89')
+codev_opinion_add ntms utf8-doc 1 claude m 判断 r1-check-01 采纳 P1 "$bad_bytes" "编排器亲验" >/dev/null 2>&1
+python3 -c 'import sys; open(sys.argv[1], encoding="utf-8").read()' "$CODEV_OPINIONS" 2>/dev/null \
+  && ok "含残损字节的写入落盘后仍是合法 UTF-8" || bad "opinions.tsv 仍写入非法 UTF-8"
+case "$(codev_opinions r1-check-01 ntms utf8-doc 1)" in *"可进执行清单"*) ok "清洗后 codev_opinions 正常回放";; *) bad "清洗后回放异常";; esac
+
+# 48d codev_archive：多轮复用会话目录自动过滤未重跑 agent、支持阶段标签、worktree 落主仓库根
+AR48=$(mktemp -d "${TMPDIR:-/tmp}/codevar48.XXXXXX"); CDIR48=$(mktemp -d "${TMPDIR:-/tmp}/codevc48.XXXXXX")
+WT48=$(mktemp -d "${TMPDIR:-/tmp}/codevwt48.XXXXXX"); rm -rf "$WT48"
+(
+  export CODEV_DIR="$CDIR48"
+  cd "$AR48" && git init -q && git config user.email t@t && git config user.name t && echo a > a.txt && git add a.txt && git commit -qm init
+  codev_prepare_call codex >/dev/null; printf 'r1 codex' > "$CDIR48/codev-out-codex.txt"; printf 'p1' > "$CDIR48/codev-prompt-codex.txt"
+  codev_prepare_call reasonix >/dev/null; printf 'r1 rx' > "$CDIR48/codev-out-reasonix.txt"; printf 'prx' > "$CDIR48/codev-prompt-reasonix.txt"
+  codev_archive doc48 1 >/dev/null || exit 11
+  # 第 2 轮只重跑了 codex，reasonix 留在会话目录未动
+  codev_prepare_call codex >/dev/null; printf 'r2 codex' > "$CDIR48/codev-out-codex.txt"
+  codev_archive doc48 2 >/dev/null || exit 12
+  # 同轮幂等重复调用仍成功
+  codev_archive doc48 2 >/dev/null || exit 13
+  [ -f "$AR48/.superpowers/codev/doc48/r1/codev-out-reasonix.txt" ] || exit 14
+  [ -f "$AR48/.superpowers/codev/doc48/r2/codev-out-codex.txt" ] || exit 15
+  [ ! -e "$AR48/.superpowers/codev/doc48/r2/codev-out-reasonix.txt" ] || exit 16
+  # 没有任何新输出就归档第 3 轮 → 拒绝把旧文件原样拷成新轮次
+  if codev_archive doc48 3 >/dev/null 2>&1; then exit 17; fi
+  # 受控阶段标签：r2-post / 3-check / challenge 放行，非法后缀拒收
+  codev_prepare_call check >/dev/null; printf 'post check' > "$CDIR48/codev-out-check.txt"
+  codev_archive doc48 r2-post >/dev/null || exit 18
+  [ -f "$AR48/.superpowers/codev/doc48/r2-post/codev-out-check.txt" ] && [ ! -e "$AR48/.superpowers/codev/doc48/r2-post/codev-out-codex.txt" ] || exit 19
+  codev_prepare_call codex >/dev/null; printf 'chal' > "$CDIR48/codev-out-codex.txt"
+  codev_archive doc48 challenge >/dev/null && [ -f "$AR48/.superpowers/codev/doc48/challenge/codev-out-codex.txt" ] || exit 20
+  if codev_archive doc48 r2-evil >/dev/null 2>&1; then exit 21; fi
+  # linked worktree 下归档落主仓库根，删 worktree 后归档仍在
+  git worktree add -q "$WT48" -b wt48 >/dev/null 2>&1
+  cd "$WT48" && codev_prepare_call codex >/dev/null && printf 'wt out' > "$CDIR48/codev-out-codex.txt"
+  codev_archive wt-slug 1 >/dev/null || exit 22
+  cd "$AR48" && git worktree remove --force "$WT48" >/dev/null 2>&1
+  [ -f "$AR48/.superpowers/codev/wt-slug/r1/codev-out-codex.txt" ] || exit 23
+); rc=$?
+[ "$rc" = 0 ] && ok "codev_archive：跨轮防残留 + 同轮幂等 + 空变更拒归档 + 阶段后缀 + worktree 落主仓库根" || bad "codev_archive 48d 失败（exit=$rc）"
+rm -rf "$AR48" "$CDIR48" "$WT48"
+
+# 48e self/check 成功但未传 CODEV_TOKENS 时附 ⚠️ 警告；round_trend 检测第 3 轮起 P1 反弹
+codev_prepare_call check >/dev/null; mk check "## 必须修
+- x" ""
+r=$(unset CODEV_TOKENS_check; report check 0)
+case "$r" in *"✔ check 完成"*"⚠️ 未传有效 CODEV_TOKENS_check"*) ok "check 漏传 token 时 ✔ 后附告警";; *) bad "check 漏传 token 未告警" "$r";; esac
+export CODEV_FINDINGS="$CODEV_DIR/f48.tsv"
+codev_finding_add ntms reb48 1 codex m r1-1 P1 A 采纳 成立 独家 a >/dev/null
+codev_finding_add ntms reb48 2 codex m r2-1 P2 A 采纳 成立 独家 b >/dev/null
+codev_finding_add ntms reb48 3 codex m r3-1 P1 A 采纳 成立 独家 c >/dev/null
+case "$(codev_round_trend ntms reb48)" in *"检测到第 3 轮起 P1 反弹"*) ok "round_trend 检出第 3 轮 P1 反弹并提示按章节冻结";; *) bad "round_trend 未报 P1 反弹" "$(codev_round_trend ntms reb48)";; esac
 
 chmod -R u+w "$CODEV_DIR" 2>/dev/null; rm -rf "$CODEV_DIR"   # 母本是 a-w 的，先恢复写权限
 echo; echo "pass=$pass fail=$fail"

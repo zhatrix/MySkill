@@ -65,20 +65,15 @@ brew install coreutils      # 提供 gtimeout
   账本与归档的轮次都接受 `3` / `r3` / `03`，统一存成 `3`。
 - 发现台账 `~/.local/state/codev/findings.tsv`：每条外部发现的裁决与亲验结果；`codev_stats` 看每个 agent/模型的
   "声称 P1 里亲验成立的比例"和"独家成立"数（这是选模型的依据，不是采纳条数）。
-- 意见与判断记录 `~/.local/state/codev/opinions.tsv`：每个 agent 对每个问题的**每一条立场**单独一行（谁提出、谁采纳、
-  谁存疑、各自给的级别和修法）。`codev_opinions <问题编号>` 事后回放某条当时各方原话立场，并判出判断组是否达成一致；
-  不带参数放全部；可用 `codev_opinions <问题编号> <仓库> <对象> <轮次> <task>` 精确筛选（空参数表示不过滤）。
-  记录按仓库/对象/轮次/task/问题隔离，历史全部展示，计票只取各判断主体最后追加的记录；P1 级别分歧或缺少具体修法不进入执行清单。
-  设 `CODEV_TASK_ID` 标识任务，跨会话恢复须沿用该值；未设置时取 `CODEV_DIR` 会话名。新记录追加 task 为第 13 列，旧 12 列仍可读并提示身份限制，补齐任务归属前仅供回顾，不据此执行或关闭问题。
-  跨会话累积，设 `CODEV_OPINIONS` 可改路径。
-- 多轮评审开新一轮前 `codev_round_trend <仓库> <文档 slug>` 看该对象历史每轮的发现数 / P1 / 参与 agent；累计 ≥ 5 轮会直接提示"先和用户看范围"。
-  三个账本的轮次统一写数字（`r12` 会被归一成 `12`），agent 列只收小写标签（模型名写模型列）。
+- 意见与判断记录 `~/.local/state/codev/opinions.tsv`：**默认单判断者模式免写（只写 `findings.tsv`）**；仅在显式启用双判断者模式（如 Claude + Codex 对去重问题独立投票）时，每个主体对每个问题的立场单独记一行。`codev_opinions <问题编号>` 回放各方立场并判出判断组是否达成一致；写入端自动做 UTF-8 合法性清洗。设 `CODEV_OPINIONS` 可改路径。
+- 多轮评审开新一轮前 `codev_round_trend <仓库> <文档 slug>` 看该对象历史每轮的发现数 / P1 / 参与 agent；累计 ≥ 5 轮或第 3 轮起检测到 P1 反弹会直接提示"先和用户看范围 / 按章节冻结"。
+  账本的轮次统一写数字（`r12` 会被归一成 `12`），agent 列只收小写标签（模型名写模型列）。
   三个账本使用 Python 3 文件锁串行追加完整行，读取时在共享锁内取得完整副本，避免半行影响统计或判断。
   读取失败返回非零；意见文件存在损坏行时，回放不据此执行或关闭问题；写入接口拒绝空白主体和问题编号。
 - 账本读写、结构化结果处理和归档需要 Python 3。结构化结果先保存计量与状态，再替换正文；解析器或存储故障会明确报错并保留原文，修复故障后可重试 `codev_report`。
 - 每轮回流 commit 只提交显式列出的文件（含对应 changelog），所有 Git 路径按字面解释，不把 `*` 或 pathspec magic 展开为额外文件；trailer 带 `Codev-Round` / `Codev-Reviewed-By: codex(gpt-5.6-sol), …` /
-  `Codev-Verified-P1: k (prev j)`，`git log --grep '^Codev-Round: 2'` 可直接查；评审原文归档到 gitignored 的
-  `.superpowers/codev/<文档>/r<N>/`，不进仓库；归档成功后不被不同内容覆盖，相同内容可重复归档。
+  `Codev-Verified-P1: k (prev j)`，`git log --grep '^Codev-Round: 2'` 可直接查；评审原文归档到主仓库根 gitignored 的
+  `.superpowers/codev/<文档>/r<N>/`（worktree 下同样落主仓库根，防删分支丢历史；多轮复用会话目录时自动过滤未重跑 agent 的残留文件；支持 `r4-check`/`r4-post`/`challenge` 阶段标签），不进仓库；归档成功后不被不同内容覆盖，相同内容可重复归档。
 - 改了 `bin/codev-lib.sh` 后 `bash tests/test-lib.sh` 与 `zsh tests/test-lib.sh` 两边都要绿；改文案按 `TESTING.md` 跑微测试与真机清单。
 
 ### 2.4 shell 说明
@@ -102,8 +97,8 @@ bash/zsh 都能正常跑。
 /codev review 并发安全和错误处理   # 带关注点
 ```
 流程：自动定 base（`@{u}` → `origin/HEAD` → `main`… 回退链，会验证 commit 存在）
-→ **Claude 自查**（不带对话上下文的 subagent 先过一遍，明显问题先修）→ 组提示词 → **secret 扫描**（扫的是修完之后的版本）
-→ 外部 agent 与 **Claude 自评**（同一份提示词、另一个 fresh subagent，标签 `self`）并行评审 → **事实核查回填**（把 agent 标注的"需核实假设"逐条查证）→ 综合出
+→ **Claude 自查（G1）**（不带对话上下文的 subagent 先过一遍，明显问题先修）→ 组提示词 → **secret 扫描**（扫的是修完之后的版本）
+→ 外部 agent 并行评审（默认不并发起 G2 `self`，仅在主力限流缺席或显式指定时启用补位）→ **事实核查回填**（把 agent 标注的"需核实假设"逐条查证）→ 综合出
 **一致性矩阵 + PASS/FAIL 门禁**（出现 P1/critical 即 FAIL）→ 问你要不要让 Claude 修复确认的问题。
 
 - codex 用原生 `codex review`（只读，从仓库根跑，自己跑 `git diff`）。
@@ -203,7 +198,8 @@ codev/
 ├── bin/
 │   └── codev-lib.sh       # 共享 shell 函数库：timeout 封装 / 沙盒 / 输出捕获 / RC 上报 / 探测
 ├── references/
-│   ├── agents.md          # 每个 agent 的精确调用命令、鉴权、只读策略、失败处理
+│   ├── agents.md          # 共享函数库、主力 agent（codex/reasonix/qoderclicn）调用、只读策略与失败处理
+│   ├── agents-extra.md    # 低频 / 备选 agent（codebuddy/pi/gemini/grok/kimi/opencode）按需调用说明
 │   ├── prompts.md         # 发给外部 agent 的提示词模板（含文件系统边界）
 │   └── synthesis.md       # 跨模型综合、一致性矩阵、PASS/FAIL 门禁规则
 ├── TESTING.md             # 测试与验收手册（库回归 / 文案微测试 / 真机验收）

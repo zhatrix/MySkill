@@ -39,7 +39,7 @@
 | `codev_bg_native <agent> <cmd…>` | 原生只读 agent（codex/gemini）：同上但**不建沙盒**、在当前 cwd（仓库根）跑。启动前经 `codev_readonly_argv_check` 核对只读参数（codex `exec` 须 `-s read-only`、gemini 须 `--approval-mode plan`，放行类参数一律拒绝），不合规 `⛔ 未启动`。 |
 | `codev_readonly_argv_check <agent> <argv…>` | 两个调用入口共用的启动守卫，规则见文末「只读实测（2026-09-26；grok/kimi 2026-09-29）与启动守卫」。合规返回 0；不合规输出原因、返回 1。 |
 | `codev_report <agent> <rc> <errfile>` | 完成行，按 `codev_classify` 的七类翻牌：`✔ ok` / `⏭ timeout` / `⛔ quota`（额度/限流：429/402 与额度短语；**过载**：503/529、"overloaded"、"experiencing high demand"——过载词只对错误句式生效：stderr 错误行，或以 `API Error` / `ERROR:` / `Error:` 开头、整段只是"服务不可用"的短 stdout；讨论过载的正常短回复不误杀；附错误行原句含重置时间）/ `⛔ auth` / `⚠️ turns`（Max turns）/ `⚠️ empty`（exit 0 但零输出）/ `⚠️ error`。**两道守卫**：① `self`/`check`：没有本轮调用戳（发出前没 `codev_prepare_call self|check`，它清掉上一轮正文/err 并写戳，记账后戳被消费）→ 拒绝记账；`CODEV_TOKENS_<agent>` > 0 而正文与 err 文件都为空 → 判定漏落盘，不记账、返回 1，提示先 Write 正文（有报告）或把错误原句写进 err（以 529 等错误结束）再 report（09-11 至 09-25 六次有报告的 G2 被记成 empty 都是这一步漏了）；② 沙盒 agent 没有代码视野（副本没铺成：超闸门 / 非 git / 铺失败；或副本建成但 0 个文件）→ ✔ 后追加"没有代码视野（原因）"警告，账本备注记 `退化:无代码视野`（用户显式 `CODEV_SANDBOX_MODE=text` 不算退化；母本≠已扫描版本则根本不启动，见 `codev_bg_sandboxed`）。错误行抽取 `codev_err_lines <err> [agent]`：对 codex 只认行首不缩进的 `ERROR:`（ntms 归档里它的运行错误全是这个格式）与 `API Error` 行，其 stderr 里回显的源码、夹具一概不认；其它 agent 认 ERROR/错误 前缀行、`API Error` / `API Error:` / `[API Error: …]`、行首的 `{"error":…}` 单行 JSON、`4xx/5xx` 后接一个空格再接内容的状态行（`401 {…}`、`403 - …`、`429 (…)`；不认 `413:  const x` 这类行号回显）、`status: 4xx/5xx`、行尾的 `context canceled`、`Max turns (N) exceeded`。**不只看退出码**：qoderclicn 额度耗尽写在 stdout 且 exit 0、codex 用量上限在 1MB stderr 尾部、reasonix `context canceled` 都实测过被旧版判成 ✔/无提示。附用时（库计时）与 tokens（codex stderr / reasonix `--metrics`）。每次追加一行到跨会话账本。 |
-| `codev_classify <agent> <rc> <out> <err>` | 归类（见上）。误报防护：stdout 只在 <600 字节时才拿去匹配额度模式；短 stdout 若**本身是一句错误**（以 `API Error` / `[API Error` / `ERROR:` / `Error:` 开头，或整段只是"service/model is (currently) unavailable/overloaded"）才启用过载词，讨论过载的正常短回复不受影响；stderr 只看 `codev_err_lines` 抽出的错误行。 |
+| `codev_classify <agent> <rc> <out> <err>` | 归类（见上）。误报防护：stdout 只在 <600 字节时才拿去匹配额度模式；短 stdout 若**本身是一句错误**（以 `API Error` / `[API Error` / `ERROR:` / `Error:` 开头，或整段只是"service/model is (currently) unavailable/overloaded"）才启用过载词，讨论过载的正常短回复不受影响；stdout 尚未产出评审结论标记而进程以 `rc≠0` 退出时（如 kimi/grok 先吐一句开场白再撞限流），优先按 stderr 错误行归类为 `quota`/`auth`/`turns`；超时（124/137）但零正文输出且 stderr 为持续过载/限流（如 gemini 10 次重试 503）归为 `quota`（备注 `超时前持续过载/限流`）。 |
 | `codev_tokens <agent>` | 能取到才输出 `tokens N`：优先 `CODEV_TOKENS_<agent>`（self/check 的来源，只认纯数字）；codex 取 stderr "tokens used"；其它取完整 metrics JSON 的顶层 prompt+completion，两项均须为非负整数，用 Python 整数相加。缺项、坏 JSON 或坏类型输出空串，不把缺项当零、不取嵌套 provider 冒充总量。 |
 | `codev_model_of <agent>` | 模型名：`CODEV_MODEL_<agent>` 环境变量 > codex stderr banner `model:` 行 > `unknown`。调用前 `export CODEV_MODEL_reasonix=deepseek-v4` 之类。 |
 | `codev_unwrap_result <agent>` | 接受带前导空白的 JSON 消息数组或单个 result 对象。先校验结构，按 0600 原子保存 metrics 和绑定正文 SHA-256 的 `codev-result-<agent>.json`，最后替换正文；保存失败保留原始 usage 供重试。重复 report 保留结构化失败，新调用清除旧状态，正文变化时不复用旧状态。`is_error=true`/`error*` 返回 10（max_turns）/11（其它错误）；解析器缺失、异常退出或结果保存失败返回 12，report 均不因 PASS 或 rc=0 放行；超时仍优先。空错误结果保留 subtype，不能处理的正文保留原文件；可解析时仍允许 `[P1]` 等普通文本。 |
@@ -47,11 +47,11 @@
 | `codev_finding_add …` / `codev_stats [repo]` | 发现台账（`CODEV_FINDINGS`，默认 `~/.local/state/codev/findings.tsv`，13 列）；统计每个 agent/模型的 P1 亲验成立率、独家成立数。awk 用 `LC_ALL=C`：macOS 自带 awk 在 UTF-8 下 `"不成立"=="成立"` 判真。**轮次收口**：`12` 与 `r12` 都写成 `12`（其它拒收）；**agent 列只收小写标签**（`codex` / `self` / `check` / `pi`，字母开头、只含 a-z 0-9 _ -），模型名写第 5 列、"实跑/推演"写 desc/note——09-11 至 09-25 的记录里同一对象轮次写成 5..9 + r10..r14、agent 写成 "self claude-opus-5"，回放时同一主体被当成两个人。 |
 | `codev_prompt_gate` | 发出前按 agent 阈值检查会话目录下全部 `codev-prompt-*.txt`：reasonix ≤ 45KB、codebuddy ≤ 25KB、其它 ≤ 50KB，逐份打 ✔/✘，任一超标返回 1；没有提示词文件时提示并返回 1（用 find 枚举，zsh 下不会因 glob 无匹配中断调用方；符号链接按目标大小算，断链报 ✘）。 |
 | `codev_scan_triage [文件]` | secret 扫描 grep 输出的分诊（stdin 或文件）：按来源聚合（`path:行:内容` / `path:内容` / 无文件名的 `行:内容`，后者归"(未带文件名)"）。高置信规则**叠加**：① 形态——PRIVATE KEY、AKIA/ASIA、`ghp_`/`github_pat_`/`sk_live_`/`sk-`/`xox?-`/`npm_`/`AIza`/`glpat-` 前缀；② 旧规则——敏感键名后接 ≥ 20 位 token（属性链、全大写环境变量名除外）；③ 字面值——敏感键名被赋字面值（`=` / `:` / `:=`，`==` 不算，一行多语句逐个查）：引号串 ≥ 6 字符、`get("K", "默认值")` 与 `${VAR:-默认值}` 的默认值、配置类文件裸值、代码里不含空白/括号且带数字或符号的裸值；纯数字、版本号、键名末词为数量/时长/元数据（`max_tokens`、`token_ttl`、`tokenType`、`secret_name`…）不算。其余命中原文逐行完整打印。返回 3 有高置信 / 4 原文超过 200 行没列全（按命中处理）/ 0 只有命名相似（启发式，不等于干净）/ 1 读取错误。扫描时 grep 带 `-H`。 |
-| `codev_round_trend <repo> <doc>` | 该对象每一轮的 发现数 / 声称 P1 / 亲验成立 P1 / 参与 agent + 累计轮数，≥ 5 轮直接提示 synthesis.md §6 的上限。多轮评审开第 N ≥ 2 轮前先打印：09-11 至 09-25 一份计划从第 5 轮磨到第 14 轮，每个新会话只看到自己那几轮。`<doc>` 要与 `codev_finding_add` 的 doc 列、`codev_archive` 的 slug 一致。 |
-| `codev_opinion_add <repo> <doc> <round> <agent> <model> <role> <issue> <stance> <severity> <fix> <note>` / `codev_opinions [issue [repo [doc [round [task]]]]]` | 意见与判断记录（`CODEV_OPINIONS`，默认 `~/.local/state/codev/opinions.tsv`）：写入仍为 11 个实参，新增第 13 列 task，取 `CODEV_TASK_ID` 或 `CODEV_DIR` 会话名；跨会话恢复须沿用 task ID。旧 12 列仍可读并提示身份限制。按仓库/对象/轮次/task/问题隔离；回放参数为空则该维度不过滤。完整历史按角色展示，计票只取各判断主体最后追加的记录，不按时间戳或模型重复计票。role=评审/判断/自审/复核，stance=提出/采纳/驳回/存疑/未返回，severity=P1/P2/P3/-，三个枚举列当场校验；缺席**必须显式记 `未返回`**。同修法也须检查 P1 级别分歧；空白、`-` 等占位修法不允许进执行清单。 |
+| `codev_round_trend <repo> <doc>` | 该对象每一轮的 发现数 / 声称 P1 / 亲验成立 P1 / 参与 agent + 累计轮数，≥ 5 轮直接提示 synthesis.md §6 的上限，第 3 轮起出现 P1 反弹或 ≥ 4 轮仍有多条 P1 时给出震荡告警。`<doc>` 要与 `codev_finding_add` 的 doc 列、`codev_archive` 的 slug 一致。 |
+| `codev_opinion_add <repo> <doc> <round> <agent> <model> <role> <issue> <stance> <severity> <fix> <note>` / `codev_opinions [issue [repo [doc [round [task]]]]]` | 意见与判断记录（`CODEV_OPINIONS`，默认 `~/.local/state/codev/opinions.tsv`）：**默认单判断者场景免写（只写 `findings.tsv`），仅在显式启用双判断者投票时使用**。写入 11 个实参，第 13 列保存 `CODEV_TASK_ID`（或 `CODEV_DIR` 会话名）；`codev_tsv_append` 自动将非法 UTF-8 字节替换为 `U+FFFD` 防止损坏 TSV。计票只取各判断主体最后追加的记录；只有判断组成员缺席投票才记 `未返回`（勿把评审员未提及误记为 `判断 未返回`）。 |
 | `codev_commit_round <files> <round> <reviewers> <p1> <prev_p1> <summary> [trailer…]` | 回流 commit：首参是空格分隔的【具体文件】列表，**清单里有开头/结尾空白或连续两个空白即拒收**（那是某个变量没绑定展开成空串的痕迹；空 token 会被静默丢弃、只提交剩下的文件却报成功）。只 `git add` 这些文件（绝不 `-A`，传目录直接拒收——否则会把同目录下用户未提交的改动一起提交）。trailer 块 `Codev-Round` / `Codev-Reviewed-By` / `Codev-Verified-P1` + 透传 trailer。无改动则拒绝提交。 轮次先经 `codev_key_round` 归一，trailer 只写规范数字（`r3` / `03` 写成 `3`）。 |
 | `codev_prev_round_commit <file> <round>` | 找触及该文件且 `Codev-Round: <round-1>` 的最近 commit（轮次先经 `codev_key_round` 归一，`r5` / `09` 可用；历史 trailer 的 `r3` / `03` 也能匹配）。取上一轮回流改了什么用 `git diff "$PREV^" -- <文件>`——`git diff "$PREV"` 在回流已提交后恒为空。 |
-| `codev_archive <slug> <round>` | prompt/out/err/metrics/result 状态先复制到暂存目录，成功后原子发布到 `<仓库根>/.superpowers/codev/<slug>/r<N>/`；相同内容可重复调用，不同内容拒绝覆盖已发布轮次。复制失败不发布，已有归档保留。拒绝点路径 slug、非数字轮次；继续使用 common gitdir 的忽略规则，忽略配置失败明确提示。 |
+| `codev_archive <slug> <round>` | prompt/out/err/metrics/result 状态先复制到暂存目录，成功后原子发布到 `<主仓库根>/.superpowers/codev/<slug>/<rdir>/`（linked worktree 下自动落到共享 gitdir 对应的主仓库根，避免删 worktree 丢失历史）；支持规范数字轮次（`3`/`r3`/`03`）及受控阶段后缀（`r4-check` / `r4-post` / `challenge`）；多轮复用同一 `CODEV_DIR` 时自动过滤上一轮未重跑 agent 的残留文件，同轮幂等重复调用仍放行，不同内容拒绝覆盖已发布轮次。 |
 | `codev_ledger_append` / `codev_ledger_recent <agent>` | 跨会话账本 `CODEV_LEDGER`（默认 `~/.local/state/codev/ledger.tsv`；12 列：时间 会话 agent 模型 类别 rc 用时 提示词字节 输出字节 tokens 成本 备注，quota 的备注带重置时间；`codev_ledger_recent` 同时兼容升级前的旧 7 列布局 时间 agent 类别 rc 用时 提示词字节 输出字节）。`codev_probe` 用它给每个 agent 标"近期 3 次结果"——连续 `quota` 的别再推荐。 |
 | `codev_auth_codex` | codex 多信号鉴权（env 或 `~/.codex/auth.json`）→ `AUTH_OK`/`AUTH_FAILED`。**已被 `codev_probe` 调用**：codex 命中时其 OK 行附带该结论。 |
 | `codev_sbox_gc` | 清理残留：`codev-sbox.*` 超 **60 分钟且 `.codev-owner` 里的 pid 已死**（owner 活着不删，但**超 7 天不看 pid 一律删**——pid 会被复用；60 分钟只是老版本沙盒无标记时的兜底启发）、会话目录 `codev.*` 超 **24 小时且目录内 24 小时内无任何文件写入**（会话目录没有单一持有者 pid，按活动时间判活）。两类清理均按物理路径跳过本次会话及其父目录，兼容符号链接和尾斜杠；当前会话定位失败时跳过清理。**已被 `codev_probe` 调用**，Step 0 顺带清。 |
@@ -274,26 +274,7 @@ fi
 - **成本**：`grep -i "tokens used" "$CODEV_DIR/codev-err-codex.txt"`（大小写不敏感）。
 - **角色**：严谨、对抗式挑刺、深度代码审查（"200 IQ 直男工程师"式第二意见）。
 
-## gemini — Google Gemini
-
-- **调用**（原生只读，用 `codev_bg_native`；环境变量走 `env`）：
-  ```bash
-  CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"; cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-  codev_bg_native gemini env GEMINI_CLI_TRUST_WORKSPACE=true gemini -p "$(cat "$PROMPT")" --approval-mode plan
-  ```
-  **别钉旧模型名**：2026-09-23 实测 `-m gemini-2.5-pro` 已下线（`ModelNotFoundError`，5 秒退出）。不传 `-m` 用 CLI 默认，
-  并在调用里 `export CODEV_MODEL_gemini=gemini-default`（要指定模型就先 `gemini --list-models` 之类确认存在）。
-- **⚠️ 503 过载是它的头号死因**：2026-09-11 至 09-25 共 7 次调用，4 次 `status: 503`（"This model is currently experiencing
-  high demand" / "The service is currently unavailable"）或撞超时零输出。`codev_report` 现在把 503/529 归 `quota`
-  （额度/限流/过载）：本轮无效、不呈现，隔一会儿重试一次或换家补位，别连着重试三次（每次都是 600-1200s 白等）。
-  它没有 `--metrics`，账本 tokens 恒为 `-`。
-- **只读保证**：`--approval-mode plan` 为**原生只读模式**（不改文件）。
-- **非受信目录**：非交互模式在未信任目录会报 "not running in a trusted directory" 直接失败；
-  用 `GEMINI_CLI_TRUST_WORKSPACE=true`（或 `--skip-trust`）。
-- **鉴权**：`gemini`（首次交互登录）或 `$GEMINI_API_KEY`。
-- **角色**：超大上下文、架构/方案发散、跨领域联想。
-
-## reasonix — DeepSeek
+## reasonix — DeepSeek（首轮可选，第 2 轮起默认剔除）
 
 - **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）：
   ```bash
@@ -349,168 +330,11 @@ fi
 - **鉴权**：Qoder 账号登录。`--list-models` 可查可用模型。
 - **角色**：代码理解、评审。
 
-## opencode — 多供应商
+## 低频 / 备选外部 CLI（`codebuddy` / `pi` / `gemini` / `grok` / `kimi` / `opencode`）
 
-- **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）：
-  ```bash
-  CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
-  root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1   # 铺母本靠 cwd 定位仓库，漏了会静默退回空目录
-  codev_bg_sandboxed opencode opencode run --agent plan "$(cat "$PROMPT")"
-  ```
-  默认纯文本便于逐字呈现；`--format json` 输出事件流（可读性差，仅需解析时用）。
-  可选 `-m <provider/model>`（如 `openai/gpt-5.4`；避免选 Anthropic 模型，否则失去跨模型
-  多样性的意义）。
-- **⚠️ 本机实测极慢/疑似挂起**：给它一个"读一个文件、列出函数名"的最小任务，**15 分钟仍未返回**
-  （同样的任务 reasonix / qoderclicn / codebuddy 都是秒级完成）。原因未查清（可能是沙盒 cwd 下
-  初始化慢、或等某个交互）。→ **必须后台执行**，并预期它经常撞 CODEV_TIMEOUT 安全网被判超时跳过。
-  把它当"有则加分、没有也不影响"的可选 agent，别放进默认推荐组合、也别让它阻塞综合。
-- **只读保证**：`--agent plan` + 沙盒。
-  ⚠️ **`--agent plan` 不够格当"原生只读"，别把它移到 `codev_bg_native` 去真仓库里跑。**
-  实测 `opencode agent list` 里 plan agent 的权限表是：`edit` → `deny *`（只放行
-  `.opencode/plans/*.md`），但**没有任何 `bash` 条目**，于是 `bash` 落到兜底的 `* → allow` 上——
-  也就是说 plan agent **能执行任意 shell**，`edit` 禁令一条 `sh -c 'echo x > f'` 就绕过去了。
-  这不是 codex `-s read-only` 那种沙盒级保证。而且这张权限表来自**用户本地 opencode 配置**
-  （实测里含用户自定义的 `external_directory` 放行项），不是 CLI 的固有不变量，随配置漂移。
-  → 结论：opencode 留在 `codev_bg_sandboxed`，`--agent plan` 只当**纵深防御的一层**。
-  另注：`--auto`（auto-approve）默认关闭，**绝不要加**（守卫会拒绝）。
-  **2026-09-26 实测（1.18.14）**：plan agent 下模型会用 bash 跑 `ls -la` 等读命令；让它写文件时是**模型自己按系统提示词
-  拒绝**，根本没发起写调用——测不到也谈不上 CLI 强制。想在 CLI 层禁 bash 的三条路都走不通：
-  ① 配置里 `bash: deny`（`opencode.json` 或 `OPENCODE_CONFIG_CONTENT` 都一样）→ 本机免费模型的服务端直接拒绝请求
-  （`OpenCode's free tier can only be used from within OpenCode`），只禁 `edit` 则正常；② `bash: ask` → 非交互下
-  第一次 bash 调用就被自动拒绝并**中止整个会话**（输出 56 字节），而它开场就会跑 `ls`，评审必然失败；
-  ③ 换非免费模型（本机 `zhipuai/glm-4.5`）→ 令牌已过期。→ 维持"只在用户点名时用"，并按最弱一档对待。
-- **鉴权**：`opencode auth`（providers）。`opencode models` 查可用模型。
-- **角色**：灵活切换多家模型，做交叉对比很方便。
-
-## pi — 多供应商（本机走 DeepSeek）
-
-- **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）。2026-09-15 起在 ntms 里临时接入、共 14 次，
-  13 次 ok、1 次超时，这里把实测形态登记下来：
-  ```bash
-  CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
-  root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1
-  export CODEV_MODEL_pi=deepseek-v4-pro
-  codev_bg_sandboxed pi pi -p --provider deepseek --model deepseek-v4-pro --thinking high --no-session --no-context-files \
-    --tools read,grep,find,ls -- "$(cat "$PROMPT")"
-  ```
-  **必须用 `--tools read,grep,find,ls` 白名单**（库的只读守卫会拒绝其它写法）：2026-09-26 实测旧写法
-  `--exclude-tools edit,write` 三类写入**全部成功**，包括用绝对路径写到工作目录之外——在 codev 沙盒里它能
-  `cd` 到真实仓库去改文件，副本的 `a-w` 挡不住。白名单写法下写文件与 shell 工具都不存在，三类写入全部做不到。
-  `--no-session`：不落会话文件；`--no-context-files`：不读 cwd 的 AGENTS.md/CLAUDE.md（沙盒里本来也没有，防它顺着路径找）；
-  `--thinking high|xhigh|max` 是推理强度（`--xhigh` 用 `max`）。
-- **只读保证**：**CLI 工具白名单**（`--tools read,grep,find,ls`，0.87.1 实测）+ 沙盒。代价：没有 bash，
-  不能跑测试/命令做核实，只能读和搜；需要它跑命令的场景不再支持。
-- **计量**：没有 `--metrics`，账本 tokens 恒为 `-`；`--mode json` 是否带 usage **未实测**，验过再改这一行。
-- **⚠️ 超时安全网一次没兜住**：2026-09-15 一次 `CODEV_TIMEOUT=1800` 的调用跑了 6904s 才以 rc=124 结束（原因未查明：
-  `timeout -k 15` 应在 1815s 内结束）。对它要用 `Monitor` 盯输出文件，超过上限 10 分钟还没翻牌就手动 `pkill -f 'pi -p'`。
-- **鉴权**：`pi auth`。
-- **角色**：能进 `./repo` 跑 bash（grep/测试）核实的执行型评审，独家发现率高于纯符号推理的 reasonix/codebuddy。
-
-## codebuddy — 腾讯（Claude Code 分支）
-
-- **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）。
-  **`--max-turns` 按任务定档，别一律 12**：
-  ```bash
-  CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
-  # 轻量咨询 / 纯 diff 意见（不要求逐条进 ./repo 核实）：
-  root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1   # 铺母本靠 cwd 定位仓库，漏了会静默退回空目录
-  codev_bg_sandboxed codebuddy codebuddy --effort minimal --max-turns 12 --tools "Read,Glob,Grep" -p "$(cat "$PROMPT")"
-  # 核实型评审（提示词要求"读 ./repo 核实事实"，spec/多轮评审都算）：
-  root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1   # 铺母本靠 cwd 定位仓库，漏了会静默退回空目录
-  codev_bg_sandboxed codebuddy codebuddy --effort minimal --max-turns 64 --tools "Read,Glob,Grep" --output-format json -p "$(cat "$PROMPT")"
-  ```
-- **只读保证**：`--tools "Read,Glob,Grep"`（只读工具白名单，同 qoderclicn 的 harness 级强制）
-  + `-p` 非交互 + 沙盒 + 提示词强约束。不要用 `-y` / `--dangerously-skip-permissions` /
-  `--permission-mode bypassPermissions`。同样**别用 `--tools ""`**（会连读文件也禁掉）。
-- **⚠️ turn 预算是 codebuddy 评审失败的头号死因（2026-08-11 实测 8 次调用 6 败）**：
-  核实型评审实际需要 **60+ 次 Read/Grep**（两次成功轮分别 63、65 次调用才出稿），
-  `--max-turns 12` 下终稿一个字没写就被掐掉（stderr `Max turns (12) exceeded`、stdout 空）。
-  且 **turn ≠ 调用数**：模型合批时 12 turns 能发 23 次调用，不合批时 40 turns 就只有 40 次——
-  同参数成败全看当轮是否合批，这就是"时好时坏"的来源。另一头是 `codev_run` 的 CODEV_TIMEOUT 上限（默认 600s）：
-  不限 turns 实测 86 次调用后被超时杀掉（同样零输出）。所以两条都要做：
-  **① 评审用 64 turns；② 用下面的"收窄核实范围"把调用数压进超时窗口**（核实型可 `export CODEV_TIMEOUT=1200`）。
-  `--effort minimal` 与 `--tools` 白名单仍是必备（放开全部工具 + 默认高 effort 曾致无限兜圈）。
-- **收窄核实范围（评审提示词必做）**：不要笼统写"逐条到 ./repo 核实"——那会把 turn 和超时
-  都烧穿。在提示词里明确：**只核实最关键的 3-5 个论断（点名文件/函数），其余凭 diff/摘录判断**；
-  或把关键代码片段直接内联进提示词（注意下条体积上限），少读盘。
-- **控制提示词体积**：codebuddy 对大提示词最敏感（阈值见下条 25KB）——有了 `./repo` 副本，大段代码可让它自己读，但读盘吃 turn，
-  取舍标准：少数关键片段内联省 turn，全量代码靠 `./repo` + 收窄核实范围。
-- **提示词 ≤ 25KB**（比通用 50KB 更严）：成功案例都是 2-25KB 的收窄版；26-30KB 全量版近三次全败（其中含 429）。
-- 仍然空输出/超时时：**先看 `codev_report` 的类别再读 `codev-err-codebuddy.txt`**，别一律归因登录：
-  `429 您的使用量已超出频率限制，将在 <时间> 重置` → 归 `quota`，错误串里的重置时间会被翻牌行带出，
-  到点再试，之前用别家补位；
-  `Max turns (N) exceeded` → 归 `turns`，按上两条调档/收窄后重试一次；
-  `400 invalid parameter value` → 服务端拒首条请求，多为 CLI 版本过旧（2026-08-11 实测
-  升级 CLI 后消失），提示用户升级 codebuddy；其余（空 stderr / 鉴权字样）才判不可用，
-  **跳过它**并如实告诉用户"codebuddy 无输出/超时，已跳过；可运行 `codebuddy` 交互登录后重试"。
-- **模型名进账本**：它没有 `-m`，每次调用前 `export CODEV_MODEL_codebuddy=codebuddy-default`（固定写这一个值；
-  写 `default` 库会归一成同名，写 unknown/漏写会把同一家拆成三桶，`codev_stats` 每桶都凑不够 20 条样本）。
-- **超时基线**：2026-09-11 至 09-25 共 56 次，6 次在 1200-1800s 撞超时零输出（提示词都已在 4-11KB、核实清单已收窄），
-  1 次结构化 is_error。收窄提示词能降但不能消掉超时；核实型任务给它 3 条以内，或第 2 轮起换 codex + self。
-- **MCP 工具**：启动事件里列着用户配置的 MCP 工具（本机 chrome-devtools 30 个），但带 `--tools "Read,Glob,Grep"`
-  时模型看不到也调不了它们（2026-09-26 实测诱导调用 `mcp__chrome-devtools__list_pages` 失败）；
-  `--strict-mcp-config` 可让它们连加载都不加载，属可选的纵深防御。
-- **鉴权**：`codebuddy`（交互登录）。
-- **角色**：中文语境下的代码评审。
-
-## grok — xAI Grok
-
-- **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）：
-  ```bash
-  CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
-  root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1   # 铺母本靠 cwd 定位仓库，漏了会静默退回空目录
-  export CODEV_MODEL_grok=grok-default
-  codev_bg_sandboxed grok grok -p "$(cat "$PROMPT")" --tools read_file,list_dir,grep --disallowed-tools search_tool,use_tool --reasoning-effort medium
-  ```
-  `-p` 单轮打印最终回答（纯文本，逐字呈现干净）；可选 `-m <model>`（`grok models` 查，本机默认 `grok-4.7`）。
-- **只读保证：`--tools read_file,list_dir,grep` + `--disallowed-tools search_tool,use_tool`，两个都必带**（守卫会拒绝缺任一的写法）。
-  1.0.44 实测：
-  ① 本机 `~/.grok/config.toml` 的 `permission_mode = "auto"`，不收工具时 `-p` 会自动放行；正向对照 `--always-approve`
-     三项写入全部写成、包括写到仓库外。
-  ② 只给 `--tools` 时模型手里仍有 `search_tool` / `use_tool` 两个元工具：让它写文件，它改走 `use_tool` 调 `write` / `bash`，
-     被 CLI 以 `'write' is not a valid MCP tool name` 拒绝——写入挡住了，但 **`use_tool` 能调到 MCP 工具**
-     （`grok mcp list` 为空，它仍从 Claude 插件配置里发现了 `mcp-search`），MCP 里若有写能力就是一条旁路。
-     再加 `--disallowed-tools search_tool,use_tool` 后工具清单只剩 `read_file, list_dir, grep`，三项写入全部做不到。
-  ③ `--permission-mode plan` 单用时工具清单里仍有 `write` / `search_replace` / `run_terminal_command`，不能当只读手段。
-  另外拒绝 `--agent` / `--agents`（agent 定义可自带工具集）、`--always-approve`、`--permission-mode auto|dontAsk`，以及会离开沙盒 cwd
-  或让 CLI 自己动仓库的 `--cwd`（实测直接读到指定目录，绕过 `./repo` 副本）、`-w/--worktree`、`--worktree-ref/--ref`、`--restore-code`、
-  `-r/--resume`、`-c/--continue`、`--fork-session`。`--tools=…` / `--disallowed-tools=…` 的 `=` 形式实测有效、守卫也认；
-  同一选项重复出现 clap 直接报 `cannot be used multiple times`，守卫先拒。
-- **推理强度**：`--reasoning-effort low|medium|high|xhigh`（`max` 会报 `unknown effort level`）；默认 `medium`，`--xhigh` 用 `xhigh`。
-- **计量**：纯文本模式无 token。`--output-format json` 输出单个对象 `{text, usage{input_tokens,output_tokens,…}, total_cost_usd}`
-  （实测），字段与 codebuddy 的 `result` 形状不同，`codev_unwrap_result` 还不认——账本 tokens 暂记 `-`。
-- **上下文注入**：它会自动加载 `~/.claude/CLAUDE.md` 当项目指令（`grok inspect` 可见），内容会随每次调用发给 xAI；
-  介意就别用它评审敏感仓库。
-- **鉴权**：`grok login`（`grok models` 首行显示登录状态）。
-- **角色**：另一家前沿模型，补 OpenAI / Google / DeepSeek 之外的视角。
-
-## kimi — Moonshot Kimi（kimi-code 2.x）
-
-- **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）：
-  ```bash
-  CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
-  root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1   # 铺母本靠 cwd 定位仓库，漏了会静默退回空目录
-  export CODEV_MODEL_kimi=kimi-default
-  codev_bg_sandboxed kimi kimi -p "$(cat "$PROMPT")" --agent-file "$(codev_kimi_agent_file)"
-  ```
-  用新版 `kimi`（kimi-code，`~/.kimi-code`），不用旧版 `kimi-cli`（1.x，它的 `--print` 模式自动放行所有工具调用）。
-  可选 `-m <alias>`（`~/.kimi-code/config.toml` 的 `default_model`）。
-- **只读保证：`--agent-file` 档案的 frontmatter `tools: Read, Glob, Grep`（工具白名单）**。`codev_kimi_agent_file` 写出
-  `$CODEV_DIR/codev-kimi-readonly.md`（0600）并打印路径。2.1.1 实测：
-  ① **不带档案的 `-p` 三项写入全部写成，包括写到仓库外**——非交互下连"危险命令先问"的策略也不装载。
-  ② `-p` 不能与 `--plan` / `--auto` 同用（`error: Cannot combine --prompt with --plan.`），plan 模式这条路走不通。
-  ③ 带档案后工具清单只剩 `Glob, Grep, Read`；用正文中性、只有白名单的档案复测，三项写入同样全部做不到（见下方实测表）。
-  守卫要求恰好一个 `--agent-file` 且是**绝对路径**（CLI 是 `cd` 进沙盒后才启动的，相对路径核对的与加载的不是同一个文件），
-  档案里恰好一行 `tools:`、值在**这一行内完整**（`a, b` / `[a, b]` / `"a, b"`）、每项都在 `Read/Glob/Grep` 内。守卫不是 YAML
-  解析器，只保证认得的形式一定安全、认不得的一律拒收：kimi 用真 YAML 解析，实测 `tools: Read,` + 缩进 `Bash`、`tools: [Read,`
-  + 列 0 `Bash]`、`tools: "Read,` + `Bash"` 三种都折成 `Read,Bash`，所以 frontmatter 含缩进行、值以 `,` 结尾、`[`/引号未在本行
-  闭合、块标量 `>`/`|`、`*` 全部拒收（没有 `tools` 或 `tools: *` 都等于全部工具）。拒绝 `--agent`（换回内置档案）、
-  `--add-dir`（把沙盒外目录加进工作区）、`-S/--session`、`-c/--continue`。
-- **输出**：stdout 是最终回答（段首带 `• `），思考过程和 `kimi version` 行在 stderr。
-- **推理强度**：CLI 没有强度旗标，用 config.toml 里模型的 `default_effort`；强度字段写"默认"。
-- **计量**：`--output-format stream-json` 实测只有 `{"role":"assistant","content":…}` 与 meta 行，不含 usage；账本 tokens 恒为 `-`。
-- **鉴权**：`kimi login`（device-code 流程）；`kimi doctor` 校验配置。
-- **角色**：长上下文、中文语境的代码理解与评审。
+2026-09-26 至 11-16 两个月实测中，以上六家的独家成立 P1 合计仅 2 条（主力 `codex` + `G1 check` 贡献了 88.8%），且部分 CLI 易受免费/5h 配额、503 过载或慢速影响，默认不再放进推荐组合。
+- **精确调用命令、只读参数与踩坑说明已拆分至 [agents-extra.md](agents-extra.md)**：仅在用户显式点名调用其中某家，或主力全部额度受限需换家补位时按需读取，避免常规评审加载冗余上下文。
+- 库的 `codev_readonly_argv_check` 对全部九家 CLI 的只读参数守卫始终生效（见下方「只读风险总结」与「只读实测」）。
 
 ---
 

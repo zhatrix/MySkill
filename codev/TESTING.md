@@ -92,3 +92,4 @@ tests/microtest/score.sh <out_root>/<label>-*                                   
 | 2026-09-26 | 5861656 评审修复（分支 fix/codev-review-5861656） | 389/389（bash/zsh；第 46 节在 5861656 库上 bash 44 / zsh 43 败） | 未跑 | 未跑 | /code-review 13 条 + codex 12 条合并去重后全部复现成立并修复，见 CHANGELOG C065-C071 |
 | 2026-09-26 | 各家 CLI 只读实测回流（分支 fix/codev-agent-readonly） | 422/422（bash/zsh；第 47 节 33 项） | 未跑 | readonly-probe：codex/gemini/reasonix/pi/codebuddy/opencode 已测，qoderclicn 额度耗尽未测 | 守卫 + pi/reasonix 调用改只读参数，见 CHANGELOG C072-C076 |
 | 2026-09-29 | 新增 grok / kimi agent | 470/470（bash/zsh；第 47 节新增 46 项，自审修复见 C080-C084） | 未跑 | readonly-probe：grok 1.0.44 / kimi 2.1.1 已测（含正向对照）；qwen 0.21.10 API key 401、cursor-agent 未登录，未接入；真机冒烟 grok/kimi 经沙盒读 ./repo 作答 ✔ | 见 CHANGELOG C077-C079 |
+| 2026-11-25 | 两月使用审计回流 | 483/483（bash/zsh；新增第 48 节 13 项） | 未跑 | 本机 `opinions.tsv` 165 行 UTF-8 损坏已修复并经 `codev_opinions` 全量回放 rc=0；外部 CLI 真机待下次评审验证 | `reports/2026-11-25-usage-audit.md`，见 CHANGELOG C085-C088 |
