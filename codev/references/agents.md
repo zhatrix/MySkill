@@ -274,7 +274,7 @@ fi
 - **成本**：`grep -i "tokens used" "$CODEV_DIR/codev-err-codex.txt"`（大小写不敏感）。
 - **角色**：严谨、对抗式挑刺、深度代码审查（"200 IQ 直男工程师"式第二意见）。
 
-## reasonix — DeepSeek（首轮可选，第 2 轮起默认剔除）
+## reasonix — DeepSeek（brainstorm 异构主力 / 外部限流兜底，移出常规 review 首轮默认）
 
 - **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）：
   ```bash
@@ -295,9 +295,7 @@ fi
   `did not complete safely: … the bounded reader cannot establish one source version; inspect explicit ranges`，
   两次重试都废（error，各 1-2 CNY）。文档 > 100KB 时提示词里给**行号区间**（章节目录 + `sed -n 'A,Bp' ./repo/<路径>`），
   写明"一次性整读会失败，只按区间读"。
-- **⚠️ 成本与收益**：2026-09-11 至 09-25 共 39 次调用，33 次 ok 合计 82 CNY，单次中位 3M tokens、719s；
-  **超时也照样计费**（1200s 超时零输出一次 4.4 CNY，09-24 一天三次失败 ≈ 9 CNY）。核实型多轮评审里第 2 轮起
-  它多次交出 0 条独家发现（09-17 两轮 9M tokens 全是重复项）。默认只放第 1 轮或用户点名；N ≥ 2 轮默认 codex + self。
+- **⚠️ 成本与收益**：累计 56 次调用耗费 113.76 CNY，单次中位 5.3M tokens、719s，**超时也照样计费**（1200s 超时零输出一次 4.4 CNY，09-24 一天三次失败 ≈ 9 CNY），而独家成立 P1 仅 6 条（占全场 1.6%，48/54 轮无独家 P1，第 2 轮起 36 轮仅 3 条）。因此**移出常规 review 首轮默认推荐**（首轮副审改优先用 0 USD 的 `codebuddy` `hy4flash-free` 或 `qoderclicn`），仅用于 `brainstorm` 多方案发散、用户点名或 `codex`/`codebuddy` 均限流冷却时的兜底；N ≥ 2 轮默认单跑 `codex`。
 - **⚠️ `--effort medium` 在 DeepSeek thinking 模型上会直接报错退出**（实测 exit=1：
   `provider "deepseek-pro" uses DeepSeek thinking; effort must be high, max, or disabled`）。
   **reasonix 是全局"默认 medium"规则的例外**：给它 `high`（或 `max`/不传）。传 medium 等于白跑一轮。
@@ -330,10 +328,10 @@ fi
 - **鉴权**：Qoder 账号登录。`--list-models` 可查可用模型。
 - **角色**：代码理解、评审。
 
-## 低频 / 备选外部 CLI（`codebuddy` / `pi` / `gemini` / `grok` / `kimi` / `opencode`）
+## 零成本副审与低频备选 CLI（`codebuddy` / `pi` / `gemini` / `grok` / `kimi` / `opencode`）
 
-2026-09-26 至 11-16 两个月实测中，以上六家的独家成立 P1 合计仅 2 条（主力 `codex` + `G1 check` 贡献了 88.8%），且部分 CLI 易受免费/5h 配额、503 过载或慢速影响，默认不再放进推荐组合。
-- **精确调用命令、只读参数与踩坑说明已拆分至 [agents-extra.md](agents-extra.md)**：仅在用户显式点名调用其中某家，或主力全部额度受限需换家补位时按需读取，避免常规评审加载冗余上下文。
+其中 `codebuddy`（本机默认 `hy4flash-free`，0 USD 免费、`--effort minimal`、提示词 ≤25KB）适合作为首轮重型评审的零成本副审或 `S` 小型计划的首轮过滤；其余五家（`pi` / `gemini` / `grok` / `kimi` / `opencode`）易受免费/5h 配额、503 过载或慢速影响，默认不进推荐组合。
+- **精确调用命令、只读参数与踩坑说明已拆分至 [agents-extra.md](agents-extra.md)**：在调用 `codebuddy`、用户显式点名其中某家，或主力额度受限需换家补位时按需读取，避免不调用时加载冗余上下文。
 - 库的 `codev_readonly_argv_check` 对全部九家 CLI 的只读参数守卫始终生效（见下方「只读风险总结」与「只读实测」）。
 
 ---

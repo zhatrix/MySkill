@@ -183,18 +183,16 @@ codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAI
 ### A. 选 agent + 选分工模式（AskUserQuestion）
 在任何要并行调用外部 agent 的节点，先用 AskUserQuestion 让用户确认**两件事**：
 
-**A1. 调用哪些 agent**（给推荐组合；**先看 Step 0 账本的近期结果，再套下面的默认**）：
-- review / 文档评审**第 1 轮**默认推荐：`codex`（主力，真仓库，近两月贡献 25.5% 独家成立 P1、中位 204s）+ 第二席按复杂度与账本挑
-  `qoderclicn` 或 `reasonix`（沙盒副本、提示词 ≤45KB；注意单次中位 5.3M tokens / ~2 CNY，48/54 轮无独家 P1，仅在首轮重型设计/复杂改动时推荐）。
-- review / 文档评审**第 N ≥ 2 轮**默认推荐：**仅 `codex`（配合前置 G1 `check`）**。`reasonix` / `codebuddy` 第 2 轮起自动剔除，只在用户显式
-  点名或传 `--keep-all-agents` 时保留（09-26 至 11-16 账本：reasonix 56 次 113.76 CNY 仅 6 条独家 P1，第 2 轮起 36 轮仅 3 条独家 P1）。
-- brainstorm / challenge 默认推荐：`codex` + `reasonix`（或 `qoderclicn`）。
-- consult 默认推荐：用户指定的那个；未指定则给 `codex` + 1 个可用备选。
-- **低频 / 备选池**（`codebuddy` / `pi` / `gemini` / `grok` / `kimi` / `opencode`）：近两月合计仅产 2 条独家 P1 且易撞免费/窗口配额或慢速，
-  默认不进推荐组合；**用户点名调用或主力全部 `quota` 需换家补位时，先 Read `references/agents-extra.md` 取精确只读命令**。
+**A1. 调用哪些 agent**（给推荐组合；**先看 Step 0 账本的近期结果与 `codex` 余量，再套下面的分层默认**）：
+- review / 文档评审**第 1 轮（重型 spec / 架构设计 / `M,L` 复杂计划，且 `codex` 余量充足）**：默认推荐 `codex`（主力，真仓库，贡献 25.5% 独家成立 P1、中位 204s；首轮介入直接拦截深层并发/事务/锁序 P1，避免 R2 推翻返工）+ `codebuddy`（`hy4flash-free` 免费 0 USD、沙盒副本、`--effort minimal`、提示词 ≤25KB，低成本补列名/签名/路径交叉核对；调用前先 Read `references/agents-extra.md`，备选 `qoderclicn`）。
+- review / 文档评审**第 1 轮（`S` 小型计划 / 局部小改动，或 `codex` 窗口余量低 ≤20%）**：先推零成本 `codebuddy`（或 `qoderclicn`）做首轮外部过滤，把稀缺 `codex` 额度留给第 2 轮收口验签。
+- review / 文档评审**第 N ≥ 2 轮**默认推荐：**仅 `codex` 单外部评审**（配合按改动体量分层的 G1，见机制 G）。`codebuddy` / `reasonix` 第 2 轮起自动剔除，只在用户显式点名、`--keep-all-agents` 或 `codex` 限流需换家补位时保留。
+- `reasonix`（DeepSeek 按量计费，单次中位 5.3M tokens / ~2 CNY，56 次 113.76 CNY 仅占全场 1.6% 独家成立 P1、48/54 轮零独家 P1）：**移出常规 review 首轮默认推荐**，仅用于 `brainstorm` 异构方案发散、用户点名，或 `codex` 与 `codebuddy`/`qoderclicn` 均冷却时的外部兜底。
+- brainstorm / challenge 默认推荐：`codex` + `reasonix`（`challenge` 也可配免费 `codebuddy` 或 `qoderclicn`）。
+- consult 默认推荐：用户指定的那个；未指定则给 `codex` + 1 个可用备选（优先免费 `codebuddy`）。
+- **其余低频 / 备选池**（`pi` / `gemini` / `grok` / `kimi` / `opencode`）：易撞免费/5h 配额、503 过载或慢速，默认不进推荐组合；**凡调用 `codebuddy` 或以上五家备选 CLI，必须先 Read `references/agents-extra.md` 取精确只读命令**。
 选项里明确写出"将调用 N 个外部 agent（消耗各自额度）"，账本里近期失败的 agent 在选项描述里注明类别与时间。
-只列 Step 0 中 `OK` 的**外部** agent。**G2 `self` 默认关闭**（09-26 至 11-16 `G1+G2` 消耗 3,026 万+ Claude Opus tokens，导致主账号频繁 429 限流，
-而 `G2 self` 仅占 8.2% 独家 P1），仅在 `codex` 限流缺席导致有效外部不足、或用户显式要求时才启用补位（见通用机制 G）。
+只列 Step 0 中 `OK` 的**外部** agent。**G2 `self` 默认关闭且与同轮 G1 `check` 严格互斥**：当轮已跑 G1 `check` 时，即便 `codex` 限流也只换 `codebuddy` 等异构外部补位，**严禁叠跑同模型 G2 `self`**；仅在全部外部 CLI 均不可用且当轮未跑 G1 `check`（或用户显式传 `--agents ...,self`）时才启用 `self`（见通用机制 G）。
 **用户已用 `--agents` 或在对话里点名 → 不弹问，直接用。**
 
 **A2. 分工模式**（两选一）：
@@ -363,24 +361,29 @@ reasonix ≈ 12 分钟、pi ≈ 13 分钟、self/check ≈ 13 分钟（G1/G2 是
 - **「Claude vs 外部 agent」一致率**（synthesis.md §4）：**仅在本轮启用了 G2 `self`（或此前跑过 `/code-review`）时产出**；默认未起 `self` 时标"本轮未启用 G2 `self`"，不拿 G1 `check` 冒充；
 - 多轮评审（`--round N`）按 synthesis.md §6：回归核对上一轮 + G1 自查 + 收敛判据。
 
-### G. 本 agent 参与：G1 必做自查 + G2 按需补位自评（不耗外部额度，但消耗 Claude 主账号额度）
+### G. 本 agent 参与：G1 分层自查 + G2 同轮互斥兜底（不耗外部额度，但消耗宿主主账号额度）
 外部 agent 不是唯一的评审方，**Claude 自己也是**——但不能是写提示词、做综合的这个上下文（它对自己写的东西是盲的）。
 用 Agent 工具起**不带本对话上下文**的 general-purpose subagent 执行，Claude 本体只做亲验与综合：
 
-**G1. 自查（review / 文档评审 / challenge 每轮必做，在 fan-out 之前）**：用 prompts.md「自审模板」。第 1 轮：对象是评审对象本身（2B 的 `git diff "$BASE"` +
-未跟踪文件 / 2F 的文档），没有回归清单；第 N ≥ 2 轮：对象是上一轮回流 diff + 上一轮发现编号清单（即 synthesis.md §6.1）。
-产出「必须修 / 建议」，Claude **逐条亲验**后直接修（最小改动），修完再组提示词发外审——09-26 至 11-16 实测 G1 独自抓出 **238 条独家成立 P1（占全场 63.3%）**，
-别让外部额度花在编排器自己就能看出来的问题上。它在真仓库里跑，**发出前后同样做双快照**（`git status --porcelain` + `git diff HEAD | codev_hash`），不一致即停下上报。
+**G1. 自查（第 1 轮全量必做 + 第 N ≥ 2 轮按改动体量分层裁剪，硬限 ≤ 20 次工具调用）**：用 prompts.md「自审模板」。
+- **第 1 轮（全量必做）**：对象是评审对象本身（2B 的 `git diff "$BASE"` + 未跟踪文件 / 2F 的文档 / 2C 的挑战对象），没有回归清单。09-26 至 11-16 实测首轮初稿 G1 抓出全场 **63.3% 独家成立 P1**，能拦下大量断链行号、漏字段与前后矛盾，避免浪费外部配额。
+- **第 N ≥ 2 轮（小改动免跑直送外审 / 大改动跑轻量 diff-only G1）**：
+  - **小改动免跑条件**：当上一轮回流采纳项 **≤ 3 条且回流 diff ≤ 5KB**，或代码评审（2B）回流提交已跑绿本地静态/单测门禁（`ruff`/`mypy`/`tsc`/`pytest`）时，**跳过本轮 G1 `check`**，直接携回归核对清单与 diff 发外审（`codex`）——上一轮刚经编排器逐条亲验改写，小补丁再拉起全套 subagent 耗时 10–30 分钟且极少产出新 P1。
+  - **大改动轻量 diff-only 模式**：回流涉及结构重写、采纳项 > 3 条或 diff > 5KB 时运行 G1，但必须将本轮改动 hunk/章节内联进 `codev-prompt-check.txt`，**只做全文同名概念 grep 同步 + 最多打开 ≤ 5 个关联源码文件按行号区间核实**，严禁重扫未改动/已冻结章节。
+- **工具调用硬预算（所有轮次强制）**：提示词必须写明**全程工具调用 ≤ 20 次**、大文件按行号区间定点读、禁止漫游无关历史文档（防止 AGY 等宿主下 subagent 单次失控空转至 5M–10M tokens / 25–38 分钟）。
+产出「必须修 / 建议」，Claude **逐条亲验**后直接修（最小改动），修完再组提示词发外审。它在真仓库里跑，**发出前后同样做双快照**（`git status --porcelain` + `git diff HEAD | codev_hash`），不一致即停下上报。
 发现编号 `r<N>-check-<两位序号>`，台账 agent 写 `check`。
 **G1 提示词与结果都要落盘并进调用账本**（此前未写 `codev-prompt-check.txt` 导致 98% 的 `check` 行 `prompt_bytes=0` 且无提示词归档）：
 发出前先把发给 subagent 的提示词写入 `$CODEV_DIR/codev-prompt-check.txt`，并执行
 `CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"; codev_prepare_call check || exit 1; printf '%s' '<模型 id>' > "$CODEV_DIR/check-model"; date +%s > "$CODEV_DIR/check-t0"`；
 收到后把 subagent 最终回复 Write 进 `$CODEV_DIR/codev-out-check.txt`（若以 429/529 错误结束则写进 `codev-err-check.txt`），再在新的 Bash 调用里照下方 G2 收尾片段记账（把 `self` 换成 `check`、必填 `CODEV_TOKENS_check=<subagent_tokens>`，漏传或传 0 库会打印 `⚠️` 警告）。
 
-**G2. 自评（默认关闭；仅在外部主力限流缺席或用户点名时按需启用）**：
-09-26 至 11-16 期间每轮固定并发 G2 消耗了 1,509 万+ Claude Opus tokens，直接诱发 10-11 月主账号频繁撞 5 小时/周限额（429），而排在 G1 之后的 G2 仅贡献 8.2% 独家 P1。
-因此**常规轮次不再启动 G2 `self`**；仅在以下情况启用：
-① 外部主力（`codex`）处于 `quota`/`auth` 缺席、需要零外部额度的第二视角补位；② 外部全部失效时兜底；③ 用户显式点名 `--agents ...,self` 或要求看「Claude vs 外部」对比。
+**G2. 自评（默认关闭；与同轮 G1 `check` 严格互斥，仅作无外部兜底或显式点名）**：
+历史归档实测同轮双跑 `G1 check + G2 self` 消耗超 3,026 万主账号 tokens，且两者底层同属同一宿主模型、盲区同构（G2 仅占 8.2% 独家 P1）。
+因此强制执行**同轮 `check` / `self` 互斥铁律**：
+① **凡当轮已运行过 G1 `check`，严禁因 `codex` 撞 `quota`/`auth` 再起同模型 G2 `self`**——外部主力缺席时一律换可用异构外部 CLI（优先免费 `codebuddy` 或 `qoderclicn`）补位；若全部外部 CLI 均失效，则直接基于本轮 G1 `check` + 编排器核验给出单方受限结论（synthesis.md §0），不重复跑第二遍同模型 subagent；
+② **仅在当轮未运行 G1 `check`（如第 N ≥ 2 轮小改动跳过了 G1，或 brainstorm/consult）且全部外部 CLI 均不可用**时，启用 G2 `self` 兜底；
+③ 用户显式点名 `--agents ...,self` 或明确要求产出「Claude vs 外部」一致率对比时按指示启用。
 启用时：把发给**沙盒 agent 的那份模板提示词**去掉「工作副本」段、前置只读声明，写入 `$CODEV_DIR/codev-prompt-self.txt`，交给 fresh subagent（标签 `self`），做前后双快照核对，收尾走同一套翻牌与账本：
 ```bash
 # 发出前（一次 Bash 调用）：提示词写到 $CODEV_DIR/codev-prompt-self.txt（账本"提示词字节"与 codev_archive 都靠它）；
@@ -412,8 +415,8 @@ err 文件，token 照填（失败前已消耗），翻牌为 `⛔ 过载`、账
 
 - brainstorm / consult 不强制 G：Claude 的 v0 方案 / 收敛结论本身就是本 agent 的产出，再起一个 subagent 重复一遍收益低；
   想要"不带上下文的第二个 Claude 视角"时可按 G2 加一个 `self`。
-- `--auto` 每轮顺序：G1 自查 → 外审（仅按需加 G2 自评）→ 综合（0.4-0.6 → 矩阵/门禁）→ 回流 → `codev_archive` + `codev_commit_round`
-  → 记录行 → 判停（synthesis.md §6.3）。
+- `--auto` 每轮顺序：G1 自查（第 1 轮全量，第 2 轮起小改动免跑/大改动轻量 diff-only）→ 外审（与同轮 `check` 互斥，不叠跑 `self`）→ 综合（0.4-0.6 → 矩阵/门禁）→ 回流 → `codev_archive` + `codev_commit_round`
+  → 记录行 → 判停（synthesis.md §6.3；仅末轮存在实质契约/逻辑改写时才补后置 G1）。
 - `codev_stats` 会把 `self` 和外部 agent 放在同一张表里比 P1 亲验成立率——这是"外审到底比 Claude 自己多看出多少"的直接数据。
 
 ---
@@ -456,10 +459,8 @@ err 文件，token 照填（失败前已消耗），翻牌为 `⛔ 过载`、账
    `git diff --no-index` **有差异就退出 1**，即每个非空的未跟踪文件都会让它返回 1——这是正常输出，
    不是上一段说的"base 无效"。`|| true` 吞掉它，否则把这段和 base 检查放进同一次 Bash 调用时，
    最后的 rc=1 会被误读成 base 无效而停下问用户；用 `&&` 串到后面的命令上则后面的全不执行。
-2. 选 agent（A）。**G1 自查**：第 1 轮 fresh-subagent 按 prompts.md「自审模板（第 1 轮变体）」看这份 diff + 未跟踪文件；
-   `--round N ≥ 2` 时按 synthesis.md §6.1 给它上一轮回流 diff（`PREV=$(codev_prev_round_commit <文件> N)` 后
-   `git diff "$PREV^" -- <文件>`：回流提交之前 → 当前工作树；别写 `git diff "$PREV"`，回流已提交时它恒为空）+ 上一轮
-   已采纳/已驳回编号清单。"必须修"由 Claude 亲验后先修掉（改动后重新确认 `git diff "$BASE"` 非空），再进第 3 步。
+2. 选 agent（A）。**G1 自查**：第 1 轮 fresh-subagent 按 prompts.md「自审模板（第 1 轮变体，≤20 次工具调用）」看这份 diff + 未跟踪文件；
+   `--round N ≥ 2` 时先取上一轮回流 diff（`PREV=$(codev_prev_round_commit <文件> N)` 后 `git diff "$PREV^" -- <文件>`：回流提交之前 → 当前工作树；别写 `git diff "$PREV"`，回流已提交时它恒为空）：若上轮采纳 ≤ 3 条且回流 diff ≤ 5KB，或回流提交已跑绿本地 `ruff`/`mypy`/`tsc`/`pytest` 门禁，**直接跳过 G1 进第 3 步**；否则按 synthesis.md §6.1 跑轻量 diff-only G1（内联回流 diff + 上一轮已采纳/已驳回编号清单，≤5 个源码文件、≤20 次工具调用）。"必须修"由 Claude 亲验后先修掉（改动后重新确认 `git diff "$BASE"` 非空），再进第 3 步。
 3. **组提示词 + 发送前 secret 扫描**：先按第 4 步的要求把每个 agent 的提示词写成 `$CODEV_DIR/codev-prompt-<agent>.txt`
    （**只写文件，不发出**），再扫。扫两个范围：通用机制 B 的提示词文件扫描（所有 agent），以及下面这段——
    扫的是**实际将发送的完整 payload**。⚠️ **`./repo` 副本模式下 payload 是
@@ -578,10 +579,10 @@ err 文件，token 照填（失败前已消耗），翻牌为 `⛔ 过载`、账
    返回非 0（非 git / 超闸门 / 铺失败 / 母本 0 个文件——空仓库或全被密钥过滤挡下），就对沙盒 agent 改用
    DOC_START/DOC_END 内联（codex/gemini 在真仓库，仍路径引用）。这个判定必须在**发出之前**做：▶ 行显示
    空目录时提示词已经发出去了，到那时只能撤回重发。铺好的母本随后被各 agent 直接复用，不多花时间。
-2. 选 agent（A）。**G1 自查（每轮）**：第 1 轮给 fresh-subagent 文档路径 + prompts.md「自审模板（第 1 轮变体）」；
+2. 选 agent（A）。**G1 自查（首轮全量 / 后续轮按改动体量分层）**：第 1 轮给 fresh-subagent 文档路径 + prompts.md「自审模板（第 1 轮变体，≤20 次工具调用）」；
    `--round N ≥ 2` 时：`PREV=$(codev_prev_round_commit "$DOC" N)` 找到上一轮回流 commit（找不到就让用户给），
    `git diff "$PREV^" -- "$DOC"` 就是"本轮改动"（上一轮回流提交之前 → 当前工作树，含那次回流及之后未提交的改动；
-   `git diff "$PREV"` 在回流已提交后恒为空），按 synthesis.md §6.1 给它文档路径 + 该 diff + 上一轮编号清单。
+   `git diff "$PREV"` 在回流已提交后恒为空）。若上一轮采纳项 **≤ 3 条且该 diff ≤ 5KB**，**跳过本轮 G1 直进第 3 步发外审**；若改动较大或涉及章节结构重写，按 synthesis.md §6.1 跑轻量 diff-only G1（内联改动 hunk + 上一轮编号清单，禁止重读未改章节，≤5 个源码文件、≤20 次工具调用）。
    自审发现由 Claude 亲验后直接改进文档，再进外审。
 3. 组提示词（prompts.md「文档评审模板」，先写文件不发出）：路径引用 + 章节目录 + 关注点 + **点名 3-8 条核实项**
    （文档里最关键、最可能与代码脱节的 `文件:行号` / 表名 / 函数 / 迁移号断言）+ 两档结论；

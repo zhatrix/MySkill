@@ -1,7 +1,7 @@
-# agents-extra.md — 低频 / 备选外部 agent 调用参考
+# agents-extra.md — 零成本副审与备选外部 agent 调用参考
 
-> 本文件收纳非默认推荐组合中的 6 个外部 CLI（`codebuddy` / `pi` / `gemini` / `grok` / `kimi` / `opencode`）。
-> **何时读取**：仅当用户显式点名调用其中某家，或主力（`codex` / `reasonix` / `qoderclicn`）全部额度受限需换家补位时按需读取。
+> 本文件收纳首轮零成本副审 `codebuddy` 及 5 个低频备选外部 CLI（`pi` / `gemini` / `grok` / `kimi` / `opencode`）。
+> **何时读取**：当第 1 轮启用免费 `codebuddy`、用户显式点名调用其中某家，或主力（`codex` / `qoderclicn`）额度受限需换家补位时按需读取。
 > 共享函数库、沙盒机制、只读风险总表与启动守卫规则仍在 [agents.md](agents.md)。
 
 ---
@@ -25,7 +25,7 @@
 - **turn 预算与提示词体积（≤ 25KB）**：
   - `--effort minimal` 固定必带（放开曾致无限兜圈）。
   - 提示词上限 **25KB**（`codev_prompt_gate` 自动按 25KB 校验），核实清单收窄到 **3-5 条**。
-  - 2026-09-26 至 11-16 实测 14 次调用：12 次 ok、2 次 quota、0 次超时，但仅贡献 1 条独家成立 P1，性价比低于 `codex`，故移出常规多轮推荐，仅在首轮补位或用户点名时启用，第 2 轮起自动剔除。
+  - 本机默认映射 `hy4flash-free`（0 USD 免费）、0 次超时，适合作为重型设计第 1 轮配合 `codex` 的零成本副审（抓列名/签名/路径偏差）、`S` 小型计划第 1 轮过滤或 `codex` 限流时的异构补位；深层并发/事务 P1 捕获力不及 `codex`，第 2 轮起自动剔除。
 
 ---
 

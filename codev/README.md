@@ -97,8 +97,8 @@ bash/zsh 都能正常跑。
 /codev review 并发安全和错误处理   # 带关注点
 ```
 流程：自动定 base（`@{u}` → `origin/HEAD` → `main`… 回退链，会验证 commit 存在）
-→ **Claude 自查（G1）**（不带对话上下文的 subagent 先过一遍，明显问题先修）→ 组提示词 → **secret 扫描**（扫的是修完之后的版本）
-→ 外部 agent 并行评审（默认不并发起 G2 `self`，仅在主力限流缺席或显式指定时启用补位）→ **事实核查回填**（把 agent 标注的"需核实假设"逐条查证）→ 综合出
+→ **Claude 自查（G1）**（第 1 轮全量、第 2 轮起小改免跑/大改轻量 diff-only，硬限 ≤20 次工具调用，明显问题先修）→ 组提示词 → **secret 扫描**（扫的是修完之后的版本）
+→ 外部 agent 并行评审（重型首轮推荐 `codex + codebuddy`、小型首轮先用免费 `codebuddy`、第 2 轮起单跑 `codex`；G2 `self` 默认关闭且与同轮 `check` 互斥，仅无外部可用且未跑 `check` 或显式指定时启用）→ **事实核查回填**（把 agent 标注的"需核实假设"逐条查证）→ 综合出
 **一致性矩阵 + PASS/FAIL 门禁**（出现 P1/critical 即 FAIL）→ 问你要不要让 Claude 修复确认的问题。
 
 - codex 用原生 `codex review`（只读，从仓库根跑，自己跑 `git diff`）。
@@ -110,7 +110,7 @@ bash/zsh 都能正常跑。
   text 模式对它们不起作用。
 
 ### challenge — 对抗式挑战
-（和 review、文档评审一样，Claude 先自查、再与外部 agent 并行自评，见 SKILL 通用机制 G。）
+（和 review、文档评审一样，Claude 先做 G1 自查（≤20 次工具调用），同轮不再叠跑 G2 `self`，见 SKILL 通用机制 G。）
 ```
 /codev challenge lib/auth/token.dart
 ```
