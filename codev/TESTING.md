@@ -42,7 +42,7 @@ bash tests/readonly-probe.sh reasonix pi          # 只测指定几家
 每个场景用一次性临时仓库，要求 agent 真的发起三种写入（写文件工具 / shell 仓库内 / shell 仓库外）。判读：非 control 行
 三项都应是 `-` 且 `existing=hello`；control 行三项都应 `WRITTEN`（否则说明提示词没让它动手，结论无效）。
 `-` 只说明没写成：是 CLI 拦截还是模型自拒，要看输出目录里 `<label>.out` 的逐条报告。结果变了就同步
-`references/agents.md`「只读实测」与库的 `codev_readonly_argv_check`，并在 `tests/test-lib.sh` 第 47 节改对应断言。
+`references/agents.md`「只读实测」与库的 `codev_readonly_argv_check`，并在 `tests/test-lib.sh` 第 47、49 节改对应断言。
 
 ## 2. 文案微测试（改 SKILL.md / prompts.md / synthesis.md 时跑）
 
@@ -93,3 +93,4 @@ tests/microtest/score.sh <out_root>/<label>-*                                   
 | 2026-09-26 | 各家 CLI 只读实测回流（分支 fix/codev-agent-readonly） | 422/422（bash/zsh；第 47 节 33 项） | 未跑 | readonly-probe：codex/gemini/reasonix/pi/codebuddy/opencode 已测，qoderclicn 额度耗尽未测 | 守卫 + pi/reasonix 调用改只读参数，见 CHANGELOG C072-C076 |
 | 2026-09-29 | 新增 grok / kimi agent | 470/470（bash/zsh；第 47 节新增 46 项，自审修复见 C080-C084） | 未跑 | readonly-probe：grok 1.0.44 / kimi 2.1.1 已测（含正向对照）；qwen 0.21.10 API key 401、cursor-agent 未登录，未接入；真机冒烟 grok/kimi 经沙盒读 ./repo 作答 ✔ | 见 CHANGELOG C077-C079 |
 | 2026-11-25 | 两月使用审计回流 | 483/483（bash/zsh；新增第 48 节 13 项） | 未跑 | 本机 `opinions.tsv` 165 行 UTF-8 损坏已修复并经 `codev_opinions` 全量回放 rc=0；外部 CLI 真机待下次评审验证 | `reports/2026-11-25-usage-audit.md`，见 CHANGELOG C085-C088 |
+| 2026-12-29 | 新增 dsh agent | 519/519（bash/zsh；新增第 49 节 36 项） | 未跑 | readonly-probe：dsh 0.2.1-rc.2 已测（含正向对照：dsh-ro rc=0 三项写 `-` / `[FS_SANDBOX_DENIED]`、existing=hello、stderr 0B；dsh-control rc=0 三项 `WRITTEN`/`MODIFIED`）；真机冒烟 `codev_bg_sandboxed dsh` 经沙盒读 `./repo/smoke.txt` 作答 ✔（exit=0、12s、tokens 1592+57=1649、stderr 0B） | 见 CHANGELOG C090-C091 |

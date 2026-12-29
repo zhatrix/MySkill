@@ -1,7 +1,7 @@
 # codev — 使用文档
 
 多 agent 协作开发编排器。让 Claude Code 在开发关键节点，把方案或代码交给**其它 agent CLI**
-（codex / gemini / reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi，各自背后是不同大模型）做独立的
+（codex / gemini / reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi / dsh，各自背后是不同大模型）做独立的
 头脑风暴、代码评审、对抗挑战，再由 Claude 做**跨模型综合**。核心信念：不同模型的盲区不同，
 交叉验证能显著减少 bug 与遗漏。
 
@@ -49,6 +49,7 @@
 | `pi` | 多供应商（本机 DeepSeek） | `pi auth` |
 | `grok` | xAI Grok | `grok login` |
 | `kimi` | Moonshot Kimi（kimi-code 2.x，不是旧版 `kimi-cli`） | `kimi login` |
+| `dsh` | DeepSeek Harness（默认 `deepseek-flash`） | `dsh web` 登录（只读补丁自动恢复）或设 `$DEEPSEEK_API_KEY` |
 
 ### 2.2 装 `timeout`（强烈建议）
 macOS 原生没有 `timeout`。**不装后台慢模型无兜底会永久挂起**，skill 会自动跳过它们。
@@ -199,7 +200,7 @@ codev/
 │   └── codev-lib.sh       # 共享 shell 函数库：timeout 封装 / 沙盒 / 输出捕获 / RC 上报 / 探测
 ├── references/
 │   ├── agents.md          # 共享函数库、主力 agent（codex/reasonix/qoderclicn）调用、只读策略与失败处理
-│   ├── agents-extra.md    # 低频 / 备选 agent（codebuddy/pi/gemini/grok/kimi/opencode）按需调用说明
+│   ├── agents-extra.md    # 低频 / 备选 agent（codebuddy/pi/gemini/grok/kimi/opencode/dsh）按需调用说明
 │   ├── prompts.md         # 发给外部 agent 的提示词模板（含文件系统边界）
 │   └── synthesis.md       # 跨模型综合、一致性矩阵、PASS/FAIL 门禁规则
 ├── TESTING.md             # 测试与验收手册（库回归 / 文案微测试 / 真机验收）
@@ -217,17 +218,17 @@ codev/
 
 ## 9. 隔离沙盒与只读仓库副本
 
-九个外部 agent 按只读保障分三档跑（后两档都在隔离沙盒里）。此外 Claude 自己的 fresh-subagent（`self`）也作为评审方
+十个外部 agent 按只读保障分三档跑（后两档都在隔离沙盒里）。此外 Claude 自己的 fresh-subagent（`self`）也作为评审方
 参与：保障级别与 opencode 同为"弱"（提示词只读 + 前后快照核对），但它跑在真实仓库而不是沙盒：
 
 | 档 | agent | 只读保障 | 跑在哪 |
 |---|---|---|---|
 | **原生只读** | codex、gemini | codex：OS 沙盒（`exec -s read-only`，`review` 默认即只读）；gemini：CLI 策略强制（`--approval-mode plan`，不注册 shell，无 OS 兜底） | 真实仓库根 |
-| **隔离沙盒** | qoderclicn、codebuddy、pi、grok、kimi、reasonix | 沙盒 + CLI 层只读（前五家工具白名单——kimi 的白名单写在 `--agent-file` 档案里，reasonix `--permission-mode read-only`）+ 提示词边界 | `mktemp -d` 沙盒，内含 `./repo` 只读副本 |
+| **隔离沙盒** | qoderclicn、codebuddy、pi、grok、kimi、reasonix、dsh | 沙盒 + CLI 层只读（前五家工具白名单——kimi 的白名单写在 `--agent-file` 档案里，reasonix `--permission-mode read-only`，dsh `codev_dsh_patch_file` 只读补丁并禁用 shell/web）+ 提示词边界 | `mktemp -d` 沙盒，内含 `./repo` 只读副本 |
 | **隔离沙盒（旗标弱）** | opencode | 沙盒 + `--agent plan`（bash 实际可用，写入只靠模型按系统提示词自觉拒绝；CLI 层禁 bash 与免费模型不兼容）+ 提示词边界 | 同上 |
 
-两档调用启动前都会核对只读参数：缺必备参数（如 reasonix 没带 `--permission-mode read-only`、pi 没用 `--tools` 白名单、kimi 没带只读档案）或带
-`--yolo` / `-y` / `--dangerously-*` / `--auto` 等放行参数，直接 `⛔ 未启动`。依据是 2026-09-26 起的各家只读实测（grok/kimi 为 2026-09-29）（`references/agents.md`
+两档调用启动前都会核对只读参数：缺必备参数（如 reasonix 没带 `--permission-mode read-only`、pi 没用 `--tools` 白名单、kimi 没带只读档案、dsh 没带只读 `--patch`）或带
+`--yolo` / `-y` / `--dangerously-*` / `--auto` 等放行参数，直接 `⛔ 未启动`。依据是 2026-09-26 起的各家只读实测（grok/kimi 为 2026-09-29，dsh 为 2026-12-29）（`references/agents.md`
 「只读实测」，脚本 `tests/readonly-probe.sh`）。
 
 沙盒里的 `./repo` 是**工作区（含未提交改动）的只读副本**：`chmod -R a-w`，不含 `.git`，

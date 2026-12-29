@@ -1397,6 +1397,111 @@ codev_finding_add ntms reb48 2 codex m r2-1 P2 A 采纳 成立 独家 b >/dev/nu
 codev_finding_add ntms reb48 3 codex m r3-1 P1 A 采纳 成立 独家 c >/dev/null
 case "$(codev_round_trend ntms reb48)" in *"检测到第 3 轮起 P1 反弹"*) ok "round_trend 检出第 3 轮 P1 反弹并提示按章节冻结";; *) bad "round_trend 未报 P1 反弹" "$(codev_round_trend ntms reb48)";; esac
 
+echo "49. 新增 dsh external agent：只读 patch 生成与守卫 + NDJSON 解包计量 + MISSING_CREDENTIAL/429 分类 + probe"
+# 49a codev_dsh_patch_file 写出 0600 补丁且重写保留 0600，codev_dsh_patch_file_ok 校验严格闭合
+DP=$(codev_dsh_patch_file)
+[ -f "$DP" ] && [ "$(stat -f %Lp "$DP" 2>/dev/null || stat -c %a "$DP")" = 600 ] \
+  && ok "codev_dsh_patch_file 写出 0600 只读补丁" || bad "dsh 补丁未写出或权限不是 0600" "$DP"
+chmod 644 "$DP"; DP2=$(codev_dsh_patch_file)
+[ "$(stat -f %Lp "$DP2" 2>/dev/null || stat -c %a "$DP2")" = 600 ] \
+  && ok "dsh 补丁重写后仍 0600" || bad "dsh 补丁重写后权限不是 0600"
+ro_ok dsh env DSH_PERMISSION_MODE=read-only dsh --profile headless --patch "$DP" --json -- PROMPT
+ro_ok dsh dsh headless "--patch=$DP" --json PROMPT
+ro_ok dsh dsh --profile headless --patch "$DP" --json -- "评审里提到 --yolo 与 --patch 的风险"
+ro_ok dsh dsh --profile headless --patch "$DP" --json -- --patch /tmp/not-a-patch
+ro_bad dsh env DSH_PERMISSION_MODE=danger-full-access dsh --profile headless --patch "$DP" --json -- PROMPT
+ro_bad dsh env DSH_PERMISSION_MODE=workspace-write dsh --profile headless --patch "$DP" --json -- PROMPT
+ro_bad dsh dsh plugin --profile headless add foo
+ro_bad dsh dsh --profile web --patch "$DP" --json -- PROMPT
+ro_bad dsh dsh tui --patch "$DP" --json -- PROMPT
+ro_bad dsh dsh --patch "$DP" --json -- PROMPT
+ro_bad dsh dsh --profile headless --json -- PROMPT
+ro_bad dsh dsh --profile headless --patch "$DP" --patch "$DP" --json -- PROMPT
+ro_bad dsh dsh --profile headless --patch ./codev-dsh-readonly.patch.yml --json -- PROMPT
+ro_bad dsh dsh --profile headless --patch "$DP" --from-default-profile web --json -- PROMPT
+ro_bad dsh dsh --profile headless --patch "$DP" --session-id session-1 --json -- PROMPT
+ro_bad dsh dsh --profile headless --patch "$DP" --dump-config
+ro_bad dsh dsh --profile headless --patch "$DP" --yolo -- PROMPT
+ro_bad dsh sh -c true --profile headless --patch "$DP"
+
+DBAD="$CODEV_DIR/dsh-bad.patch.yml"
+# 含 !!js / workspace-write / danger-full-access / insert: 均拒
+printf '%s\n' '- id: sandbox-policy' '  config:' '    mode: read-only' '- id: approval' '  config:' '    policy: never' '- id: tool-bash' '  disabled: !!js true' '- id: tool-pwsh' '  disabled: true' '- id: tool-jobs' '  disabled: true' '- id: tool-web' '  disabled: true' > "$DBAD"
+ro_bad dsh dsh --profile headless --patch "$DBAD" --json -- PROMPT
+printf '%s\n' '- id: sandbox-policy' '  config:' '    mode: workspace-write' '- id: approval' '  config:' '    policy: never' '- id: tool-bash' '  disabled: true' '- id: tool-pwsh' '  disabled: true' '- id: tool-jobs' '  disabled: true' '- id: tool-web' '  disabled: true' > "$DBAD"
+ro_bad dsh dsh --profile headless --patch "$DBAD" --json -- PROMPT
+printf '%s\n' '- id: sandbox-policy' '  config:' '    mode: read-only' '# danger-full-access' > "$DBAD"
+ro_bad dsh dsh --profile headless --patch "$DBAD" --json -- PROMPT
+printf '%s\n' 'insert:' '- id: tool-bash' '  disabled: false' > "$DBAD"
+ro_bad dsh dsh --profile headless --patch "$DBAD" --json -- PROMPT
+# 缺 mode: read-only / policy: never / disabled: false / 重复覆盖均拒
+printf '%s\n' '- id: approval' '  config:' '    policy: never' '- id: tool-bash' '  disabled: true' '- id: tool-pwsh' '  disabled: true' '- id: tool-jobs' '  disabled: true' '- id: tool-web' '  disabled: true' > "$DBAD"
+ro_bad dsh dsh --profile headless --patch "$DBAD" --json -- PROMPT
+printf '%s\n' '- id: sandbox-policy' '  config:' '    mode: read-only' '- id: approval' '  config:' '    policy: ask' '- id: tool-bash' '  disabled: true' '- id: tool-pwsh' '  disabled: true' '- id: tool-jobs' '  disabled: true' '- id: tool-web' '  disabled: true' > "$DBAD"
+ro_bad dsh dsh --profile headless --patch "$DBAD" --json -- PROMPT
+printf '%s\n' '- id: sandbox-policy' '  config:' '    mode: read-only' '- id: approval' '  config:' '    policy: never' '- id: tool-bash' '  disabled: false' '- id: tool-pwsh' '  disabled: true' '- id: tool-jobs' '  disabled: true' '- id: tool-web' '  disabled: true' > "$DBAD"
+ro_bad dsh dsh --profile headless --patch "$DBAD" --json -- PROMPT
+printf '%s\n' '- id: sandbox-policy' '  config:' '    mode: read-only' '- id: approval' '  config:' '    policy: never' '- id: tool-bash' '  disabled: true' '- id: tool-pwsh' '  disabled: true' '- id: tool-jobs' '  disabled: true' '- id: tool-web' '  disabled: true' '- id: tool-bash' '  disabled: false' > "$DBAD"
+ro_bad dsh dsh --profile headless --patch "$DBAD" --json -- PROMPT
+rm -f "$DBAD"
+
+# 49b dsh --json NDJSON 多步解包、token 累加与 reasoning stderr 降噪
+codev_prepare_call dsh >/dev/null
+cat > "$CODEV_DIR/codev-out-dsh.txt" <<'DSH_OK_JSON'
+{"type":"session","sessionId":"session-dsh-ok","cwd":"/tmp/r"}
+{"type":"status","phase":"turn_start","turn":1}
+{"type":"status","phase":"step_start","turn":1,"step":1}
+{"type":"tool_call","callId":"c1","tool":"read","input":{"file_path":"a.txt"}}
+{"type":"tool_result","callId":"c1","status":"completed","result":"hello"}
+{"type":"status","phase":"step_end","turn":1,"step":1,"usage":{"inputTokens":1200,"outputTokens":50,"totalTokens":1250}}
+{"type":"status","phase":"step_start","turn":1,"step":2}
+{"type":"text","text":"### A. 已查证\n- 无问题 PASS"}
+{"type":"status","phase":"step_end","turn":1,"step":2,"usage":{"inputTokens":1300,"outputTokens":75,"totalTokens":1375}}
+{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}
+{"type":"final","text":"### A. 已查证\n- 无问题 PASS"}
+DSH_OK_JSON
+printf '%s\n' 'dsh: reasoning:' 'let me think about step 1...' > "$CODEV_DIR/codev-err-dsh.txt"
+CODEV_MODEL_dsh=deepseek-flash r=$(report dsh 0)
+case "$r" in *"✔ dsh 完成 exit=0"*"tokens 2625"*) ok "dsh NDJSON 解包并累加多步 tokens=2625";; *) bad "dsh 解包/计量失败" "$r";; esac
+case "$r" in *"stderr 含错误行"*) bad "dsh: reasoning: 误报为错误行" "$r";; *) ok "dsh: reasoning: 不触发 stderr 错误警告";; esac
+[ "$(cat "$CODEV_DIR/codev-out-dsh.txt")" = "### A. 已查证
+- 无问题 PASS" ] && ok "dsh 正文已解包还原" || bad "dsh 正文解包错误" "$(cat "$CODEV_DIR/codev-out-dsh.txt")"
+r_idem=$(CODEV_MODEL_dsh=deepseek-flash report dsh 0)
+case "$r_idem" in *"✔ dsh 完成"*"tokens 2625"*) ok "dsh 重复 report 幂等通过";; *) bad "dsh 重复 report 异常" "$r_idem";; esac
+
+# 49c MISSING_CREDENTIAL → auth（不被 unwrap_rc=11 降级为 error），429 → quota，pre-turn error → error
+codev_prepare_call dsh >/dev/null
+cat > "$CODEV_DIR/codev-out-dsh.txt" <<'DSH_AUTH_JSON'
+{"type":"session","sessionId":"session-dsh-auth","cwd":"/tmp/r"}
+{"type":"status","phase":"turn_start","turn":1}
+{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"error","error":{"code":"MISSING_CREDENTIAL","message":"llm-deepseek: no API key"}}}
+{"type":"final","text":""}
+DSH_AUTH_JSON
+printf '%s\n' 'dsh: MISSING_CREDENTIAL: llm-deepseek: no API key' > "$CODEV_DIR/codev-err-dsh.txt"
+r_auth=$(CODEV_MODEL_dsh=deepseek-flash report dsh 1)
+case "$r_auth" in *"⛔ dsh 鉴权失败"*) ok "dsh MISSING_CREDENTIAL 归为 auth（未降级为 error）";; *) bad "dsh MISSING_CREDENTIAL 分类错" "$r_auth";; esac
+
+codev_prepare_call dsh >/dev/null
+cat > "$CODEV_DIR/codev-out-dsh.txt" <<'DSH_429_JSON'
+{"type":"session","sessionId":"session-dsh-429","cwd":"/tmp/r"}
+{"type":"status","phase":"turn_start","turn":1}
+{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"error","error":{"code":"RATE_LIMIT","message":"429 Too Many Requests"}}}
+{"type":"final","text":""}
+DSH_429_JSON
+printf '%s\n' 'dsh: RATE_LIMIT: 429 Too Many Requests' > "$CODEV_DIR/codev-err-dsh.txt"
+r_429=$(CODEV_MODEL_dsh=deepseek-flash report dsh 1)
+case "$r_429" in *"⛔ dsh 额度"*) ok "dsh 429 归为 quota（未降级为 error）";; *) bad "dsh 429 分类错" "$r_429";; esac
+
+codev_prepare_call dsh >/dev/null
+printf '%s\n' '{"type":"error","message":"unknown option --bad"}' > "$CODEV_DIR/codev-out-dsh.txt"
+printf '%s\n' "dsh: unknown option '--bad'" > "$CODEV_DIR/codev-err-dsh.txt"
+r_pre=$(CODEV_MODEL_dsh=deepseek-flash report dsh 1)
+case "$r_pre" in *"⚠️ dsh 非零退出"*) ok "dsh pre-turn error 归为 error";; *) bad "dsh pre-turn error 分类错" "$r_pre";; esac
+
+# 49d codev_probe 探测 dsh
+r_pr=$(PATH=/nonexistent codev_probe 2>/dev/null)
+case "$r_pr" in *"MISS dsh"*|*"OK   dsh"*) ok "probe 列出 dsh";; *) bad "probe 没列 dsh" "$r_pr";; esac
+
 chmod -R u+w "$CODEV_DIR" 2>/dev/null; rm -rf "$CODEV_DIR"   # 母本是 a-w 的，先恢复写权限
 echo; echo "pass=$pass fail=$fail"
 [ "$fail" = 0 ]

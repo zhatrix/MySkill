@@ -1,7 +1,7 @@
 ---
 name: codev
 description: >
-  Use when 用户要多个外部模型（codex / gemini / reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi）
+  Use when 用户要多个外部模型（codex / gemini / reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi / dsh）
   对方案、代码改动、spec 或实施计划文档做独立评审、头脑风暴、对抗挑战或咨询，并由 Claude 做跨模型综合。
   触发词："多 agent 评审 / 第二意见 / 头脑风暴 / 跨模型 / 让 codex 挑刺 / 评审我的改动 / 外审 /
   评审这份 spec·计划 / 第 N 轮评审 / codev / codev review / codev brainstorm / codev challenge / codev consult"。
@@ -33,12 +33,12 @@ allowed-tools:
   - **两个调用入口启动前都会核对只读参数**（`codev_readonly_argv_check`，按 2026-09-26 各家实测定规则，见 `agents.md`
     「只读实测」）：缺必备参数或带 `--yolo` / `-y` / `--dangerously-*` / `--auto` 等放行参数，打 `⛔ 未启动` 不记账。
     实测里除 codex 外，参数一错各家都能写到仓库外——别绕过它，照 agents.md 的命令抄。
-  - **其余七个**（reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi）→ `codev_bg_sandboxed`，在
+  - **其余八个**（reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi / dsh）→ `codev_bg_sandboxed`，在
     **隔离沙盒**里跑：cwd 是 `mktemp -d` 出来的沙盒，真实仓库**不在**里面，但沙盒内铺了一份
     `./repo` —— 工作区（含未提交改动）的**只读副本**。它们既能读全部代码，写入默认只落到副本上、
     随沙盒删掉。再叠加各自的只读/禁工具旗标（见 `agents.md` 表格）+ 提示词边界，共三层。
     **这是 cwd 隔离 + 副本/母本 `a-w`，不是 OS 级沙盒**：防的是误写；同用户进程刻意枚举 `$TMPDIR`
-    仍能找到并改回权限，防不了恶意 agent。**仓库敏感时要做两件事**：`CODEV_SANDBOX_MODE=text` 让七个沙盒 agent
+    仍能找到并改回权限，防不了恶意 agent。**仓库敏感时要做两件事**：`CODEV_SANDBOX_MODE=text` 让八个沙盒 agent
     只拿提示词文本；**同时 `--agents` 排除 codex/gemini**——它们在真实仓库里跑，`-s read-only` 只挡写不挡读，
     `.gitignore` 掉的 `.env`、客户数据它们照样读得到，text 模式对它们没有任何作用。
   - **别把第二组挪进真实仓库**，除非确认其旗标是**沙盒级**而非"框架答应不调用写工具"
@@ -55,7 +55,7 @@ allowed-tools:
 
 参考文件（按需 Read，不要一次性全读）：
 - `references/agents.md` — 共享库函数表、主力 agent（`codex` / `reasonix` / `qoderclicn`）调用命令、只读策略与失败处理。
-- `references/agents-extra.md` — 低频 / 备选 agent（`codebuddy` / `pi` / `gemini` / `grok` / `kimi` / `opencode`）调用细节；**仅在用户点名或主力全部限流需换家补位时按需 Read**。
+- `references/agents-extra.md` — 低频 / 备选 agent（`codebuddy` / `pi` / `gemini` / `grok` / `kimi` / `opencode` / `dsh`）调用细节；**仅在用户点名或主力全部限流需换家补位时按需 Read**。
 - `references/prompts.md` — 发给外部 agent 的提示词模板（含文件系统边界）。
 - `references/synthesis.md` — 跨模型综合、一致性矩阵、PASS/FAIL 门禁规则。
 - `references/changelog.md` — 发生文件修改时调用 `prowler-changelog`、选择日志路径、逐项记录实际变更；只读评审不新增变更条目。
@@ -190,7 +190,7 @@ codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAI
 - `reasonix`（DeepSeek 按量计费，单次中位 5.3M tokens / ~2 CNY，56 次 113.76 CNY 仅占全场 1.6% 独家成立 P1、48/54 轮零独家 P1）：**移出常规 review 首轮默认推荐**，仅用于 `brainstorm` 异构方案发散、用户点名，或 `codex` 与 `codebuddy`/`qoderclicn` 均冷却时的外部兜底。
 - brainstorm / challenge 默认推荐：`codex` + `reasonix`（`challenge` 也可配免费 `codebuddy` 或 `qoderclicn`）。
 - consult 默认推荐：用户指定的那个；未指定则给 `codex` + 1 个可用备选（优先免费 `codebuddy`）。
-- **其余低频 / 备选池**（`pi` / `gemini` / `grok` / `kimi` / `opencode`）：易撞免费/5h 配额、503 过载或慢速，默认不进推荐组合；**凡调用 `codebuddy` 或以上五家备选 CLI，必须先 Read `references/agents-extra.md` 取精确只读命令**。
+- **其余低频 / 备选池**（`pi` / `gemini` / `grok` / `kimi` / `opencode` / `dsh`）：`dsh`（DeepSeek Harness，默认 `deepseek-flash`、`≤50KB`、只读补丁 + `--json` 精确计 token）可作为低开销异构外部评审；其余五家易撞免费/5h 配额、503 过载或慢速，默认不进推荐组合；**凡调用 `codebuddy` 或以上六家备选 CLI，必须先 Read `references/agents-extra.md` 取精确只读命令**。
 选项里明确写出"将调用 N 个外部 agent（消耗各自额度）"，账本里近期失败的 agent 在选项描述里注明类别与时间。
 只列 Step 0 中 `OK` 的**外部** agent。**G2 `self` 默认关闭且与同轮 G1 `check` 严格互斥**：当轮已跑 G1 `check` 时，即便 `codex` 限流也只换 `codebuddy` 等异构外部补位，**严禁叠跑同模型 G2 `self`**；仅在全部外部 CLI 均不可用且当轮未跑 G1 `check`（或用户显式传 `--agents ...,self`）时才启用 `self`（见通用机制 G）。
 **用户已用 `--agents` 或在对话里点名 → 不弹问，直接用。**
@@ -280,7 +280,7 @@ export CODEV_MODEL_reasonix=deepseek-v4-pro
 codev_bg_sandboxed reasonix reasonix run "$(cat "$PROMPT")" --effort high --permission-mode read-only --metrics "$CODEV_DIR/codev-metrics-reasonix.json" -p
 # qoderclicn 调用骨架：export CODEV_MODEL_qoderclicn=qoder-default
 #   codev_bg_sandboxed qoderclicn qoderclicn --reasoning-effort medium --tools "Read,Glob,Grep" -p "$(cat "$PROMPT")"
-# 其余六个低频/备选 CLI（codebuddy / pi / gemini / grok / kimi / opencode）的精确只读旗标与计量参数，
+# 其余七个低频/备选 CLI（codebuddy / pi / gemini / grok / kimi / opencode / dsh）的精确只读旗标与计量参数，
 # 调用前【必须】先 Read references/agents-extra.md 原样照抄——库的 codev_readonly_argv_check 会逐家拦截缺参或放行参数。
 ```
 - **推理强度默认 `medium`**（防慢）；**例外：reasonix 必须 `high`/`max`**（DeepSeek thinking 模型
@@ -299,7 +299,7 @@ codev_bg_sandboxed reasonix reasonix run "$(cat "$PROMPT")" --effort high --perm
   默认模型；codex 不用设，库从 stderr banner 取）。没设就记 `unknown`，commit trailer 与统计都会失真；
 - **无 timeout 时**：`codev_bg_*` 会自动跳过该 agent（后台裸跑=永久挂起）并清空其旧输出文件；确要它参与就改前台串行或装 coreutils；
 - **只读隔离**：codex/gemini 用 `codev_bg_native`（沙盒级只读，在真实仓库根跑，可并行）；
-  reasonix/qoderclicn/opencode/codebuddy/pi/grok/kimi 用 `codev_bg_sandboxed`（隔离沙盒 + `./repo` 只读副本，
+  reasonix/qoderclicn/opencode/codebuddy/pi/grok/kimi/dsh 用 `codev_bg_sandboxed`（隔离沙盒 + `./repo` 只读副本，
   见 agents.md (a)/(a')/(b)）；
 - **库缺失即中止**：Step 0 的 `cp`/`source` 已带 `|| exit 1`，库拷贝失败会直接停下报错（不再"手抄内联"——
   98 行库靠人肉内联极易出错）。若真遇到，检查 `<SKILL_DIR>` 是否替换成头部 Base directory 字面值后重跑 Step 0。

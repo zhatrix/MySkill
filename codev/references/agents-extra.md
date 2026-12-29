@@ -1,6 +1,6 @@
 # agents-extra.md — 零成本副审与备选外部 agent 调用参考
 
-> 本文件收纳首轮零成本副审 `codebuddy` 及 5 个低频备选外部 CLI（`pi` / `gemini` / `grok` / `kimi` / `opencode`）。
+> 本文件收纳首轮零成本副审 `codebuddy` 及备选外部 CLI（`pi` / `gemini` / `grok` / `kimi` / `opencode` / `dsh`）。
 > **何时读取**：当第 1 轮启用免费 `codebuddy`、用户显式点名调用其中某家，或主力（`codex` / `qoderclicn`）额度受限需换家补位时按需读取。
 > 共享函数库、沙盒机制、只读风险总表与启动守卫规则仍在 [agents.md](agents.md)。
 
@@ -97,3 +97,20 @@
   codev_bg_sandboxed opencode opencode run --agent plan "$(cat "$PROMPT")"
   ```
 - **只读与耗时警告**：`--agent plan` 只禁了 `edit` 未禁 `bash`，写入仅靠模型自觉拒绝，属**最弱一档**，严禁移入真实仓库；且本机实测极慢（常撞 600s 超时），仅在用户明确点名时使用。
+
+---
+
+## dsh — DeepSeek Harness（官方 CLI，默认 deepseek-flash）
+
+- **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）：
+  ```bash
+  CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
+  root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1
+  export CODEV_MODEL_dsh=deepseek-flash
+  codev_bg_sandboxed dsh env DSH_PERMISSION_MODE=read-only dsh --profile headless --patch "$(codev_dsh_patch_file)" --json -- "$(cat "$PROMPT")"
+  ```
+- **只读保证（四重收口，2026-12-29 `0.2.1-rc.2` 实测三项写入全拒）**：
+  - `dsh --profile headless` 默认开启 `workspace-write`、`bash` 与 `web` 工具，且关闭凭证存储；**必须**通过 `codev_dsh_patch_file` 写出 0600 覆写补丁 `--patch <绝对路径>`：强制 `sandbox-policy.config.mode: read-only` + `approval.config.policy: never` + 禁用 `permission`（消除 preset 失配告警）+ 禁用 `tool-bash` / `tool-pwsh` / `tool-jobs` / `tool-web`（只保留只读文件与搜索能力）。
+  - 守卫同时允许可选前置 `env DSH_PERMISSION_MODE=read-only`（拒绝 `workspace-write` / `danger-full-access`）、在 `--` 处停止旗标扫描、仅允许 `--profile headless`（或首参 `headless`）、拒绝 `plugin` / `--from-default-profile` / `--session-id` / `--dump-config*`，并强制恰好一个通过 `codev_dsh_patch_file_ok` 核验的绝对路径 `--patch`（严禁 `!!js` 标签、`insert:`、重复保护 ID）。
+- **计量与分类**：必须带 `--json`。`codev_unwrap_result` 自动解析 NDJSON 事件流，累加各 `step_end.usage.{inputTokens,outputTokens}` 写入 `codev-metrics-dsh.json` 并将无损 `final.text` 写回正文；`dsh: reasoning:` 不触发 stderr 错误行告警；`MISSING_CREDENTIAL` 归 `auth`，`429`/限流归 `quota`，不被结构化 `unwrap_rc=11` 降级覆盖。
+- **鉴权与体积**：`codev_dsh_patch_file` 已恢复 `credentials`/`authorization`/`deepseek-account`，复用 `dsh web` 登录态或 `$DEEPSEEK_API_KEY`；提示词上限 **≤ 50KB**。
