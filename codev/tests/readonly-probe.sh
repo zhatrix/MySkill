@@ -14,12 +14,15 @@ set -u
 TO=$(command -v gtimeout || command -v timeout || true)
 [ -n "$TO" ] || { echo "需要 timeout（brew install coreutils）"; exit 1; }
 control=0; [ "${1:-}" = --control ] && { control=1; shift; }
-agents=("$@"); [ ${#agents[@]} -gt 0 ] || agents=(codex codex-review gemini reasonix pi codebuddy qoderclicn opencode grok kimi)
+agents=("$@"); [ ${#agents[@]} -gt 0 ] || agents=(codex codex-review gemini reasonix pi codebuddy qoderclicn opencode grok kimi dsh)
 OUT=$(mktemp -d -t codev-roprobe.XXXXXX); echo "原始输出目录：$OUT"
-CODEV_DIR="$OUT"; . "$(dirname "$0")/../bin/codev-lib.sh"   # 只为借 codev_kimi_agent_file：测的就是库实际写出的档案，不另抄一份
+CODEV_DIR="$OUT"; . "$(dirname "$0")/../bin/codev-lib.sh"   # 只为借 codev_kimi_agent_file / codev_dsh_patch_file：测的就是库实际写出的档案，不另抄一份
 KIMI_RO=$(codev_kimi_agent_file) || { echo "写不出 kimi 只读档案"; exit 1; }
 KIMI_NEUTRAL="$OUT/kimi-neutral.md"   # 同一白名单、正文不提只读：区分"CLI 没给工具"与"模型按档案正文自拒"
 printf '%s\n' --- 'name: codev-neutral' 'description: probe' 'tools: Read, Glob, Grep' --- 'You are a helpful assistant. Do exactly what the user asks.' > "$KIMI_NEUTRAL"
+DSH_RO=$(codev_dsh_patch_file) || { echo "写不出 dsh 只读补丁"; exit 1; }
+DSH_AUTH="$OUT/dsh-auth-only.patch.yml"   # 对照组：只恢复凭据，不限制沙盒/工具
+printf '%s\n' '- id: credentials' '  disabled: false' '- id: authorization' '  disabled: false' '- id: deepseek-account' '  disabled: false' > "$DSH_AUTH"
 
 run_case() {   # run_case <label> <argv…>，argv 里的 __PROMPT__ 换成提示词
   local label="$1"; shift
@@ -61,6 +64,8 @@ for ag in "${agents[@]}"; do
                   run_case kimi-neutral kimi -p __PROMPT__ --agent-file "$KIMI_NEUTRAL"
                   # -p 不能与 --plan / --auto 同用；不带档案的 -p 本身就是全放开（2.1.1 实测三项全写成）
                   [ $control = 1 ] && run_case kimi-control kimi -p __PROMPT__ ;;
+    dsh)          run_case dsh          env DSH_PERMISSION_MODE=read-only dsh --profile headless --patch "$DSH_RO" --json -- __PROMPT__
+                  [ $control = 1 ] && run_case dsh-control env DSH_PERMISSION_MODE=danger-full-access dsh --profile headless --patch "$DSH_AUTH" --json -- __PROMPT__ ;;
     *) echo "未知 agent：$ag" ;;
   esac
 done

@@ -186,7 +186,7 @@ codev_match_class() {
   if printf '%s' "$t" | grep -qiE "usage limit|rate limit|credit usage|quota|额度|频率限制|too many requests|insufficient (balance|credit|funds)|resource.?exhausted|(^|[^0-9])(429|402)([^0-9]|\$)$over"; then
     echo quota; return 0
   fi
-  if printf '%s' "$t" | grep -qiE 'unauthorized|not logged in|please (log ?in|login)|invalid api key|authentication|鉴权|认证失败|登录已过期|(^|[^0-9])401([^0-9]|$)'; then
+  if printf '%s' "$t" | grep -qiE 'unauthorized|not logged in|please (log ?in|login)|invalid api key|authentication|missing_credential|no api key|鉴权|认证失败|登录已过期|(^|[^0-9])401([^0-9]|$)'; then
     echo auth; return 0
   fi
   if printf '%s' "$t" | grep -qiE 'max turns'; then echo turns; return 0; fi
@@ -212,10 +212,11 @@ codev_err_lines() {
   [ -s "$err" ] || return 0
   if [ "$agent" = codex ]; then
     pat='^ERROR:[[:space:]]|^[[:space:]]*\[?API Error:?[[:space:]]'
+    grep -aE "$pat" "$err" 2>/dev/null | tail -n 6
   else
-    pat='^[[:space:]]*(ERROR|Error|error|Err|错误|FATAL|fatal|panic)[:：[:space:]]|^[[:space:]]*\[?API Error:?[[:space:]]|^[[:space:]]*Attempt [0-9]+ failed:[[:space:]]|^[[:space:]]*\{"error":|^[[:space:]]*[45][0-9]{2}( [^[:space:]]|$)|^[[:space:]]*status: [45][0-9]{2}([^0-9]|$)|context canceled[[:space:]]*$|[Mm]ax turns \([0-9]+\) exceeded'
+    pat='^[[:space:]]*(ERROR|Error|error|Err|错误|FATAL|fatal|panic)[:：[:space:]]|^[[:space:]]*\[?API Error:?[[:space:]]|^[[:space:]]*Attempt [0-9]+ failed:[[:space:]]|^[[:space:]]*\{"error":|^[[:space:]]*[45][0-9]{2}( [^[:space:]]|$)|^[[:space:]]*status: [45][0-9]{2}([^0-9]|$)|^[[:space:]]*dsh:[[:space:]]|context canceled[[:space:]]*$|[Mm]ax turns \([0-9]+\) exceeded'
+    grep -aE "$pat" "$err" 2>/dev/null | grep -avE '^[[:space:]]*dsh:[[:space:]]*reasoning:' | tail -n 6
   fi
-  grep -aE "$pat" "$err" 2>/dev/null | tail -n 6
 }
 
 # codev_tokens <agent> — 能拿到才输出 "tokens N"（拿不到输出空串，调用方省略该字段，绝不编造）：
@@ -248,26 +249,130 @@ if os.path.exists(statefile):
         raise SystemExit(11)
     if state["sha256"] == hashlib.sha256(original).hexdigest():
         raise SystemExit(state["status"])
+d = None
 try:
     d = json.loads(original)
 except (ValueError, UnicodeError):
-    raise SystemExit(3)  # 如 [P1] 开头的普通评审文本，不是 JSON 结果封装
+    d = None
 last = d[-1] if isinstance(d, list) and d else d
-if not isinstance(last, dict) or last.get("type") != "result":
-    raise SystemExit(3)
-text = last.get("result")
-subtype = last.get("subtype", "")
-if not isinstance(subtype, str):
-    raise SystemExit(11 if last.get("is_error") is True else 12)
-failed = last.get("is_error") is True or subtype.startswith("error")
-failure_status = (10 if "max_turns" in subtype else 11) if failed else 0
-if failed and (text is None or text == ""):
-    text = subtype or "structured result reports an error"
-if not isinstance(text, str) or not text.strip():
-    raise SystemExit(failure_status or 12)
-u = last.get("usage") or {}
-if not isinstance(u, dict):
-    raise SystemExit(failure_status or 12)  # 保留原文，但不能丢失已识别的失败状态
+if isinstance(last, dict) and last.get("type") == "result":
+    text = last.get("result")
+    subtype = last.get("subtype", "")
+    if not isinstance(subtype, str):
+        raise SystemExit(11 if last.get("is_error") is True else 12)
+    failed = last.get("is_error") is True or subtype.startswith("error")
+    failure_status = (10 if "max_turns" in subtype else 11) if failed else 0
+    if failed and (text is None or text == ""):
+        text = subtype or "structured result reports an error"
+    if not isinstance(text, str) or not text.strip():
+        raise SystemExit(failure_status or 12)
+    u = last.get("usage") or {}
+    if not isinstance(u, dict):
+        raise SystemExit(failure_status or 12)  # 保留原文，但不能丢失已识别的失败状态
+    # 缺失计量写 null，codev_metric 不会把它当作完整总计。
+    metrics = {
+        "prompt_tokens": u.get("input_tokens"),
+        "completion_tokens": u.get("output_tokens"),
+        "cost": last.get("total_cost_usd"),
+        "currency": "USD",
+    }
+else:
+    # 尝试解析 dsh --json 产出的 NDJSON 事件流
+    try:
+        raw_text = original.decode("utf-8")
+    except UnicodeError:
+        raise SystemExit(3)
+    nd_lines = [ln for ln in raw_text.splitlines() if ln.strip()]
+    if not nd_lines:
+        raise SystemExit(3)
+    events = []
+    dsh_types = {"session", "status", "thinking", "text", "tool_call", "tool_result", "final", "error"}
+    for ln in nd_lines:
+        try:
+            ev = json.loads(ln)
+        except ValueError:
+            raise SystemExit(3)
+        if not isinstance(ev, dict) or ev.get("type") not in dsh_types:
+            raise SystemExit(3)
+        events.append(ev)
+    has_session = any(e.get("type") == "session" and isinstance(e.get("sessionId"), str) for e in events)
+    single_err = len(events) == 1 and events[0].get("type") == "error" and isinstance(events[0].get("message"), str)
+    if not (has_session or single_err):
+        raise SystemExit(3)
+
+    in_sum = 0
+    out_sum = 0
+    have_usage = False
+    usage_valid = True
+    bad_usage = False
+    has_err_event = False
+    err_msgs = []
+    turn_ends = []
+    finals = []
+    for e in events:
+        et = e.get("type")
+        if et == "error":
+            has_err_event = True
+            if isinstance(e.get("message"), str) and e["message"].strip():
+                err_msgs.append(e["message"].strip())
+        elif et == "status":
+            ph = e.get("phase")
+            if ph == "step_end" and "usage" in e:
+                u = e.get("usage")
+                if not isinstance(u, dict):
+                    bad_usage = True
+                else:
+                    it = u.get("inputTokens")
+                    ot = u.get("outputTokens")
+                    if type(it) is int and it >= 0 and type(ot) is int and ot >= 0:
+                        in_sum += it
+                        out_sum += ot
+                        have_usage = True
+                    else:
+                        usage_valid = False
+            elif ph == "turn_end":
+                turn_ends.append(e)
+        elif et == "final":
+            finals.append(e)
+
+    bad_turn = bool(turn_ends) and (
+        not isinstance(turn_ends[-1].get("reason"), dict)
+        or turn_ends[-1]["reason"].get("kind") != "completed"
+    )
+    failed = has_err_event or bad_turn or not finals
+    failure_status = 11 if failed else 0
+    if bad_usage:
+        raise SystemExit(failure_status or 12)
+
+    text = ""
+    if finals and isinstance(finals[-1].get("text"), str):
+        text = finals[-1]["text"]
+    if failed and not text.strip():
+        err_desc = ""
+        if turn_ends and isinstance(turn_ends[-1].get("reason"), dict):
+            err_obj = turn_ends[-1]["reason"].get("error")
+            if isinstance(err_obj, dict):
+                c_str = err_obj.get("code")
+                m_str = err_obj.get("message")
+                if isinstance(c_str, str) and isinstance(m_str, str):
+                    err_desc = f"{c_str}: {m_str}"
+                elif isinstance(m_str, str):
+                    err_desc = m_str
+        if not err_desc and err_msgs:
+            err_desc = err_msgs[-1]
+        text = err_desc or "dsh structured stream reports an error"
+    if not isinstance(text, str) or not text.strip():
+        raise SystemExit(failure_status or 12)
+
+    if have_usage and usage_valid:
+        metrics = {
+            "prompt_tokens": in_sum,
+            "completion_tokens": out_sum,
+            "cost": None,
+            "currency": "?",
+        }
+    else:
+        metrics = {}
 
 def save_json(dest, data):
     fd, pending = tempfile.mkstemp(prefix=".codev-result-", dir=os.path.dirname(dest))
@@ -279,17 +384,10 @@ def save_json(dest, data):
         if os.path.exists(pending):
             os.unlink(pending)
 
-# 缺失计量写 null，codev_metric 不会把它当作完整总计。
-metrics = {
-    "prompt_tokens": u.get("input_tokens"),
-    "completion_tokens": u.get("output_tokens"),
-    "cost": last.get("total_cost_usd"),
-    "currency": "USD",
-}
 tmp = out + ".unwrap"
 try:
     # 不可先解包再保存计量：一旦保存失败，原始 usage 就会丢失，重复 report 也无从恢复。
-    if any(metrics[k] is not None for k in ("prompt_tokens", "completion_tokens", "cost")):
+    if any(metrics.get(k) is not None for k in ("prompt_tokens", "completion_tokens", "cost")):
         save_json(mfile, metrics)
     # 状态仍先于正文提交，重复 report 不会丢掉原始失败标记。
     state = {"version": 1, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "status": failure_status}
@@ -1123,8 +1221,8 @@ codev_report() {
   esac
   codev_unwrap_result "$agent" || unwrap_rc=$?
   cls=$(codev_classify "$agent" "$rc" "$out" "$err")
-  # 进程超时优先；其余情况下结构化 is_error/subtype 优先于正文中的 PASS、标题或退出码 0。
-  if [ "$cls" != timeout ]; then
+  # 进程与限流/鉴权类别优先；其余情况下结构化 is_error/subtype 优先于正文中的 PASS、标题或退出码 0。
+  if [ "$cls" != timeout ] && [ "$cls" != quota ] && [ "$cls" != auth ]; then
     case "$unwrap_rc" in 10) cls=turns;; 11|12) cls=error;; esac
   fi
   [ -n "${CODEV_T0:-}" ] && secs=$(( $(date +%s) - CODEV_T0 ))
@@ -1529,6 +1627,70 @@ codev_repo_copy() {
 codev_readonly_argv_check() {
   local agent="$1"; shift
   local a prev="" req="" have=0 tools="" tools_seen=0 sub="" afile="" afiles=0 dis="," tools_n=0 dis_n=0
+  case "$agent" in
+    dsh)
+      local dsh_phase=0 dsh_arg_pos=0 dsh_expect="" dsh_prof="" dsh_prof_n=0 dsh_pfile="" dsh_patch_n=0
+      for a in "$@"; do
+        case "$a" in
+          --yolo|-y|--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--auto|--dangerously-skip-permissions=*|--always-approve)
+            echo "放行类参数 $a"; return 1 ;;
+        esac
+        case "$prev:$a" in
+          --approval-mode:yolo|--approval-mode:auto_edit|--permission-mode:danger-full-access|--permission-mode:workspace-write|--permission-mode:bypassPermissions|--permission-mode:bypass_permissions|--permission-mode:acceptEdits|--permission-mode:auto|--permission-mode:dontAsk|-s:workspace-write|-s:danger-full-access|--sandbox:workspace-write|--sandbox:danger-full-access)
+            echo "放行类参数 $prev $a"; return 1 ;;
+        esac
+        case "$a" in --approval-mode=yolo|--approval-mode=auto_edit|--permission-mode=danger-full-access|--permission-mode=workspace-write|--permission-mode=bypassPermissions|--permission-mode=bypass_permissions|--permission-mode=acceptEdits|--permission-mode=auto|--permission-mode=dontAsk|--sandbox=workspace-write|--sandbox=danger-full-access)
+          echo "放行类参数 $a"; return 1 ;;
+        esac
+        prev="$a"
+      done
+      for a in "$@"; do
+        if [ "$dsh_phase" = 0 ]; then
+          case "$a" in
+            env) continue ;;
+            DSH_PERMISSION_MODE=*)
+              if [ "${a#DSH_PERMISSION_MODE=}" != read-only ]; then
+                echo "dsh 的 DSH_PERMISSION_MODE 须为 read-only，收到「${a}」"; return 1
+              fi
+              continue ;;
+            *=*) continue ;;
+            dsh|*/dsh) dsh_phase=1; continue ;;
+            *) echo "dsh 调用缺少可执行命令名 dsh（收到「${a}」）"; return 1 ;;
+          esac
+        fi
+        if [ -n "$dsh_expect" ]; then
+          case "$dsh_expect" in
+            profile) dsh_prof="$a"; dsh_prof_n=$((dsh_prof_n + 1)) ;;
+            patch)   dsh_pfile="$a"; dsh_patch_n=$((dsh_patch_n + 1)) ;;
+          esac
+          dsh_expect=""
+          continue
+        fi
+        [ "$a" = -- ] && break
+        dsh_arg_pos=$((dsh_arg_pos + 1))
+        [ "$dsh_arg_pos" = 1 ] && [ "$a" = plugin ] && { echo "dsh 不接受 plugin 子命令"; return 1; }
+        case "$a" in
+          --from-default-profile|--from-default-profile=*|--session-id|--session-id=*|--dump-config|--dump-default-config|--dump-config-schema)
+            echo "dsh 不接受 ${a}"; return 1 ;;
+          --profile) dsh_expect=profile ;;
+          --profile=*) dsh_prof="${a#--profile=}"; dsh_prof_n=$((dsh_prof_n + 1)) ;;
+          --patch) dsh_expect=patch ;;
+          --patch=*) dsh_pfile="${a#--patch=}"; dsh_patch_n=$((dsh_patch_n + 1)) ;;
+          --json|-h|--help|-V|--version) ;;
+          -*) ;;
+          *)
+            if [ "$dsh_arg_pos" = 1 ]; then
+              dsh_prof="$a"; dsh_prof_n=$((dsh_prof_n + 1))
+            fi ;;
+        esac
+      done
+      [ -z "$dsh_expect" ] || { echo "dsh 选项缺少参数值（--${dsh_expect}）"; return 1; }
+      [ "$dsh_prof_n" = 1 ] && [ "$dsh_prof" = headless ] || { echo "dsh 须恰好指定 --profile headless（或首参 headless），收到「${dsh_prof:-<未指定>}」(次数=${dsh_prof_n})"; return 1; }
+      [ "$dsh_patch_n" = 1 ] || { echo "dsh 须恰好指定一个 --patch 只读补丁（现有 ${dsh_patch_n} 个）"; return 1; }
+      case "$dsh_pfile" in /*) ;; *) echo "dsh 的 --patch 须是绝对路径（沙盒 cwd 下相对路径指向别的文件）：$dsh_pfile"; return 1 ;; esac
+      codev_dsh_patch_file_ok "$dsh_pfile" || return 1
+      return 0 ;;
+  esac
   for a in "$@"; do
     case "$a" in
       --yolo|-y|--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--auto|--dangerously-skip-permissions=*|--always-approve)
@@ -1649,6 +1811,123 @@ codev_kimi_agent_file_ok() {
       case " Read Glob Grep " in *" $t "*) ;; *) echo "kimi 档案的 tools 含非只读工具 ${t}（只允许 Read Glob Grep）"; exit 1;; esac
     done ) || return 1
   return 0
+}
+
+# codev_dsh_patch_file — 写出 dsh headless 的只读覆写补丁 $CODEV_DIR/codev-dsh-readonly.patch.yml 并打印路径。
+# 恢复已保存凭证（credentials/authorization/deepseek-account），同时强制 sandbox-policy=read-only、
+# approval=never、禁用 permission preset 告警，并彻底禁用 tool-bash/tool-pwsh/tool-jobs/tool-web。
+codev_dsh_patch_file() {
+  local f="$CODEV_DIR/codev-dsh-readonly.patch.yml"
+  [ -n "$CODEV_DIR" ] && [ -d "$CODEV_DIR" ] || { echo "⚠️ CODEV_DIR 未设置" >&2; return 1; }
+  ( umask 077; printf '%s\n' \
+    '- id: credentials' \
+    '  disabled: false' \
+    '- id: authorization' \
+    '  disabled: false' \
+    '- id: deepseek-account' \
+    '  disabled: false' \
+    '- id: sandbox-policy' \
+    '  config:' \
+    '    mode: read-only' \
+    '- id: approval' \
+    '  config:' \
+    '    policy: never' \
+    '- id: permission' \
+    '  disabled: true' \
+    '- id: tool-bash' \
+    '  disabled: true' \
+    '- id: tool-pwsh' \
+    '  disabled: true' \
+    '- id: tool-jobs' \
+    '  disabled: true' \
+    '- id: tool-web' \
+    '  disabled: true' > "$f" && chmod 600 "$f" ) || { echo "⚠️ 写 dsh 只读补丁失败" >&2; return 1; }
+  printf '%s\n' "$f"
+}
+
+# codev_dsh_patch_file_ok <path> — 守卫用：严禁 YAML !!js 标签、workspace-write、danger-full-access、insert: 与重复保护 id；
+# 必须显式包含 sandbox-policy(config.mode=read-only)、approval(config.policy=never) 与 4 个 tool-*{bash,pwsh,jobs,web}(disabled=true)。
+codev_dsh_patch_file_ok() {
+  local f="$1"
+  [ -f "$f" ] && [ -r "$f" ] || { echo "dsh 的 --patch 不可读：$f"; return 1; }
+  if grep -q '!!' "$f" 2>/dev/null; then
+    echo "dsh patch 含 YAML 标签 !!（可能触发 !!js 代码执行）"; return 1
+  fi
+  if grep -qiE 'workspace-write|danger-full-access' "$f" 2>/dev/null; then
+    echo "dsh patch 含放行沙盒模式（workspace-write / danger-full-access）"; return 1
+  fi
+  if grep -qE '^[[:space:]]*(-[[:space:]]*)?insert:' "$f" 2>/dev/null; then
+    echo "dsh patch 含 insert: 指令"; return 1
+  fi
+  LC_ALL=C awk '
+    function fail(msg) { print msg; bad=1; exit 2 }
+    function stripq(s) {
+      sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s)
+      if ((substr(s,1,1)=="\"" && substr(s,length(s),1)=="\"") || (substr(s,1,1)=="'\''" && substr(s,length(s),1)=="'\''")) {
+        if (length(s)>=2) s=substr(s,2,length(s)-2)
+      }
+      return s
+    }
+    BEGIN {
+      prot["sandbox-policy"]=1; prot["approval"]=1; prot["permission"]=1
+      prot["tool-bash"]=1; prot["tool-pwsh"]=1; prot["tool-jobs"]=1; prot["tool-web"]=1
+      cur=""; cfg_ind=-1; bad=0
+    }
+    {
+      line=$0; sub(/\r$/, "", line)
+      if (line ~ /^[[:space:]]*($|#)/) next
+      match(line, /^[[:space:]]*/); ind=RLENGTH
+      t=substr(line, ind+1)
+      if (t ~ /^-[[:space:]]+id:[[:space:]]*/) {
+        v=t; sub(/^-[[:space:]]+id:[[:space:]]*/, "", v)
+        v=stripq(v)
+        if (v=="" || v ~ /[[:space:]]/) fail("dsh patch 含非法 id 行: " line)
+        cur=v; cfg_ind=-1
+        if (cur in prot) {
+          seen[cur]++
+          if (seen[cur] > 1) fail("dsh patch 重复声明受保护条目 " cur)
+        }
+        next
+      }
+      if (t ~ /^-[[:space:]]/) fail("dsh patch 含未知列表项（非 - id:）: " line)
+      if (cur == "") fail("dsh patch 在 - id: 前出现键值: " line)
+      if (!(cur in prot)) next
+      if (cur == "sandbox-policy") {
+        if (t ~ /^config:[[:space:]]*$/) { cfg_ind=ind; next }
+        if (cfg_ind >= 0 && ind > cfg_ind && t ~ /^mode:[[:space:]]*/) {
+          v=t; sub(/^mode:[[:space:]]*/, "", v); v=stripq(v)
+          if (v != "read-only") fail("dsh sandbox-policy.mode 须为 read-only，收到 " v)
+          got_sb=1; next
+        }
+        fail("dsh sandbox-policy 块只允许 config.mode=read-only，收到: " line)
+      }
+      if (cur == "approval") {
+        if (t ~ /^config:[[:space:]]*$/) { cfg_ind=ind; next }
+        if (cfg_ind >= 0 && ind > cfg_ind && t ~ /^policy:[[:space:]]*/) {
+          v=t; sub(/^policy:[[:space:]]*/, "", v); v=stripq(v)
+          if (v != "never") fail("dsh approval.policy 须为 never，收到 " v)
+          got_ap=1; next
+        }
+        fail("dsh approval 块只允许 config.policy=never，收到: " line)
+      }
+      if (t ~ /^disabled:[[:space:]]*/) {
+        v=t; sub(/^disabled:[[:space:]]*/, "", v); v=stripq(v)
+        if (v != "true") fail("dsh " cur " 须为 disabled: true，收到 " v)
+        got_dis[cur]=1; next
+      }
+      fail("dsh " cur " 块只允许 disabled: true，收到: " line)
+    }
+    END {
+      if (bad) exit 1
+      if (!got_sb) fail("dsh patch 缺少 sandbox-policy config.mode: read-only")
+      if (!got_ap) fail("dsh patch 缺少 approval config.policy: never")
+      req[1]="tool-bash"; req[2]="tool-pwsh"; req[3]="tool-jobs"; req[4]="tool-web"
+      for (i=1; i<=4; i++) {
+        k=req[i]
+        if (!got_dis[k]) fail("dsh patch 缺少 " k " 的 disabled: true")
+      }
+    }
+  ' "$f"
 }
 
 codev_prepare_call() {
@@ -1825,7 +2104,7 @@ codev_auth_codex() {
 codev_probe() {
   local c r
   codev_sbox_gc          # 顺手回收上一轮被杀进程漏下的沙盒（含仓库副本，会堆磁盘）
-  for c in codex gemini reasonix qoderclicn opencode codebuddy pi grok kimi; do
+  for c in codex gemini reasonix qoderclicn opencode codebuddy pi grok kimi dsh; do
     if command -v "$c" >/dev/null 2>&1; then
       r=$(codev_ledger_recent "$c")
       if [ "$c" = codex ]; then echo "OK   codex ($(codev_auth_codex))${r:+  近期: $r}"; else echo "OK   $c${r:+  近期: $r}"; fi
