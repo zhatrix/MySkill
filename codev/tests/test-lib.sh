@@ -10,6 +10,7 @@ export LIB0="$LIB"
 export CODEV_DIR=$(mktemp -d -t codevtest.XXXXXX)
 export CODEV_LEDGER="$CODEV_DIR/ledger.tsv"      # 测试不碰真账本
 export CODEV_TIMEOUT=600
+export CODEV_PROXY_GUARD=off
 source "$LIB" || { echo "FATAL: source 失败"; exit 1; }
 pass=0; fail=0
 ok()   { pass=$((pass+1)); echo "  ✔ $1"; }
@@ -1753,6 +1754,584 @@ ro_bad codex codex exec PROMPT -s read-only -c 'model_reasoning_effort="medium"'
 ro_bad codex codex exec PROMPT -s read-only -c 'approval_policy="on-request"'
 ro_bad codex codex exec PROMPT -s read-only -a on-request -c 'approval_policy="never"'
 ro_bad codex codex exec PROMPT -s read-only -- -c 'approval_policy="never"'
+
+echo "52. Clash Party 三层零密钥代理预检（codev_proxy_check + 三大入口拦截）"
+T52=$(mktemp -d -t codev52.XXXXXX)
+M52_OK="$T52/mock_ok"
+M52_OFF="$T52/mock_off"
+mkdir -p "$M52_OK" "$M52_OFF"
+printf 'utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n' > "$M52_OK/ifconfig.out"
+printf '198.18/15          utun4              UCSg              utun4\n' > "$M52_OK/netstat.out"
+printf '{"mode":"rule","tun":{"enable":true}}\n' > "$M52_OK/api.json"
+printf '7890\n' > "$M52_OK/ports_open"
+
+# 52a: 开关、非法脱敏截断、URL 校验与脱敏、Mock 目录前置、ALLOW_DIRECT_ONCE 横幅、坏 python3 桩、非导出变量
+r52=$(PATH=/nonexistent CODEV_PROXY_GUARD=off codev_proxy_check 2>"$T52/err52a.txt"); rc52=$?
+[ "$rc52" = 0 ] && [ -z "$r52" ] && [ ! -s "$T52/err52a.txt" ] && ok "52a: CODEV_PROXY_GUARD=off + PATH=/nonexistent 静默放行" || bad "52a: off 旁路异常 ($rc52)" "$r52"
+
+r52=$(CODEV_PROXY_GUARD=false codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_GUARD_INVALID_CONFIG:*) true;; *) false;; esac && ok "52a: 未知 CODEV_PROXY_GUARD Fail-Closed" || bad "52a: 未知开关未拦截 ($rc52)" "$r52"
+
+bad_gm=$(printf 'false\nSECRET_KEY_123456789012345678901234567890')
+r52=$(CODEV_PROXY_GUARD="$bad_gm" CODEV_ALLOW_DIRECT_ONCE=1 codev_proxy_check 2>/dev/null); rc52=$?
+case "$r52" in PROXY_GUARD_INVALID_CONFIG:*falseSECRET_KEY_1234567890123456*)
+  case "$r52" in *78901234567*) bad "52a: 开关脱敏未截断" "$r52";; *) [ "$rc52" = 1 ] && ok "52a: 控制符剔除截断 <=32 且不被 ALLOW_DIRECT_ONCE 旁路" || bad "52a: rc=$rc52" "$r52";; esac ;;
+*) bad "52a: 控制符脱敏失败" "$r52" ;; esac
+
+bad_u_err52=0
+for bad_u in \
+  "http://10.0.0.2:9090" \
+  "http://0.0.0.0:9090" \
+  "http://[::]:9090" \
+  "http://example.com:9090" \
+  "http://127.0.0.1:" \
+  "http://[::1]:" \
+  "http://127.0.0.1:0" \
+  "http://127.0.0.1:65536" \
+  "http://127.0.0.1:9090/evil" \
+  "http://127.0.0.1:9090?a=1" \
+  "file:///etc/passwd" \
+  "http://127.0.0.1:9090 " \
+  "$(printf 'http://127.0.0.1:9090\nx')"
+do
+  r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_API_URL="$bad_u" CODEV_PROXY_MOCK_DIR="$M52_OK" CODEV_ALLOW_DIRECT_ONCE=1 codev_proxy_check 2>"$T52/uerr.txt"); rc52=$?
+  if [ "$rc52" != 1 ] || [ -s "$T52/uerr.txt" ] || ! case "$r52" in PROXY_INVALID_API_URL:*) true;; *) false;; esac; then
+    bad "52a: 非法 URL 未拦截 ($bad_u, rc=$rc52)" "$r52"
+    bad_u_err52=1
+  fi
+done
+[ "$bad_u_err52" = 0 ] && ok "52a: 非回环/0.0.0.0/::/空端口/越界端口/控制符 URL 均早于 ALLOW_DIRECT_ONCE 拒绝"
+
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_API_URL="http://u52:TOP_SECRET_URL_PW@127.0.0.1:9090" CODEV_PROXY_MOCK_DIR="$M52_OK" codev_proxy_check 2>"$T52/uerr2.txt"); rc52=$?
+[ "$rc52" = 1 ] && ! printf '%s%s' "$r52" "$(cat "$T52/uerr2.txt")" | grep -q 'TOP_SECRET_URL_PW' && case "$r52" in PROXY_INVALID_API_URL:*) ok "52a: URL 凭据剥离无泄露";; *) bad "52a: URL 凭据错误码错" "$r52";; esac || bad "52a: URL 凭据泄露或未拦截" "$r52"
+
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_API_URL="http://127.0.0.1:9090/" CODEV_PROXY_MOCK_DIR="$M52_OK" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 0 ] && [ -z "$r52" ] && ok "52a: 回环 URL 尾斜杠归一通过" || bad "52a: 回环尾斜杠 URL 失败 ($rc52)" "$r52"
+
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$T52/no_such_dir" CODEV_ALLOW_DIRECT_ONCE=1 codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_INACTIVE_CONFIRM_REQUIRED:*"mock dir missing"*) ok "52a: 缺失 MOCK_DIR 早于 ALLOW_DIRECT_ONCE 拦截";; *) bad "52a: 缺失 MOCK_DIR 异常 ($rc52)" "$r52";; esac
+
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_OFF" CODEV_ALLOW_DIRECT_ONCE=1 codev_proxy_check 2>"$T52/dir_err.txt"); rc52=$?
+[ "$rc52" = 0 ] && [ -z "$r52" ] && grep -q 'CODEV_ALLOW_DIRECT_ONCE=1 已启用：已跳过 Clash Party 代理预检（实际出站路径未验证）' "$T52/dir_err.txt" && ok "52a: CODEV_ALLOW_DIRECT_ONCE=1 零 stdout 且 stderr 打横幅" || bad "52a: ALLOW_DIRECT_ONCE 横幅异常 ($rc52)" "$r52 / $(cat "$T52/dir_err.txt")"
+
+mkdir -p "$T52/badpy"
+printf '#!/bin/sh\nexit 1\n' > "$T52/badpy/python3"
+chmod +x "$T52/badpy/python3"
+r52=$(PATH="$T52/badpy:$PATH" CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_OK" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_PYTHON3_UNAVAILABLE:*) ok "52a: 非 /usr/bin 坏 python3 桩直接报 PROXY_PYTHON3_UNAVAILABLE";; *) bad "52a: 坏 python3 桩报错异常 ($rc52)" "$r52";; esac
+
+r52=$( ( unset CODEV_PROXY_GUARD; CODEV_PROXY_GUARD=auto; CODEV_PROXY_MOCK_DIR="$M52_OK"; codev_proxy_check ) 2>/dev/null ); rc52=$?
+[ "$rc52" = 0 ] && [ -z "$r52" ] && [ "${CODEV_PROXY_GUARD:-}" = "off" ] && ok "52a: 非导出 shell 变量透传且不污染父 shell" || bad "52a: 非导出变量透传异常 ($rc52)" "$r52"
+
+# 52b: L1/L2a/L3 真值表、精确路由边界、tun_via_default + tun.enable、仅核心 pgrep -x mihomo
+r52=$(CODEV_PROXY_GUARD=clash_party CODEV_PROXY_MOCK_DIR="$M52_OK" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 0 ] && [ -z "$r52" ] && ok "52b: tun_via_198_18 + api(rule) + port 7890 放行" || bad "52b: TUN 正常态失败 ($rc52)" "$r52"
+
+M52_SYS="$T52/mock_sys"
+mkdir -p "$M52_SYS"
+printf 'en0: flags=8863<UP,BROADCAST,SMART,RUNNING> mtu 1500\n' > "$M52_SYS/ifconfig.out"
+printf '<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : 127.0.0.1\n}\n' > "$M52_SYS/scutil.out"
+printf '{"mode":"global","tun":{"enable":false}}\n' > "$M52_SYS/api.json"
+printf '4321\n' > "$M52_SYS/pgrep.out"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_SYS" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 0 ] && ok "52b: sysproxy + api(global,tun=false) + pgrep mihomo 放行" || bad "52b: sysproxy 态失败 ($rc52)" "$r52"
+
+M52_DIR="$T52/mock_direct"
+cp -R "$M52_OK" "$M52_DIR"
+printf '{"mode":"direct","tun":{"enable":true}}\n' > "$M52_DIR/api.json"
+printf '12345\n' > "$M52_DIR/pgrep.out"
+printf '<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : 127.0.0.1\n}\n' > "$M52_DIR/scutil.out"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_DIR" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_DIRECT_MODE:*) ok "52b: api(direct) 压倒 TUN/sysproxy/port/pgrep 硬拒";; *) bad "52b: direct 未硬拒 ($rc52)" "$r52";; esac
+
+M52_NEG1="$T52/mock_198_180"
+mkdir -p "$M52_NEG1"
+printf 'utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n' > "$M52_NEG1/ifconfig.out"
+printf '198.180.0.0/16     utun4              UCSg              utun4\n128.0/10           utun4              UCSg              utun4\n' > "$M52_NEG1/netstat.out"
+printf '{"mode":"rule","tun":{"enable":true}}\n' > "$M52_NEG1/api.json"
+printf '7890\n' > "$M52_NEG1/ports_open"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_NEG1" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_INACTIVE_CONFIRM_REQUIRED:*"tun19818=0 tundflt=0 clash_tun=0"*) ok "52b: 198.180.0.0/16 与 128.0/10 负例不被误判";; *) bad "52b: 路由前缀负例误判 ($rc52)" "$r52";; esac
+
+M52_VPN="$T52/mock_vpn"
+mkdir -p "$M52_VPN"
+printf 'utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n' > "$M52_VPN/ifconfig.out"
+printf 'default            link#20            UCSg              utun3\n' > "$M52_VPN/netstat.out"
+printf '7890\n' > "$M52_VPN/ports_open"
+printf '{"mode":"rule"}\n' > "$M52_VPN/api.json"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_VPN" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_INACTIVE_CONFIRM_REQUIRED:*"clash_tun=0"*) ok "52b: VPN default + tun.enable 缺失拦截";; *) bad "52b: VPN default 误放行 ($rc52)" "$r52";; esac
+printf '{"mode":"rule","tun":{"enable":false}}\n' > "$M52_VPN/api.json"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_VPN" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && ok "52b: VPN default + tun.enable=false 无 sysproxy 拦截" || bad "52b: VPN tun=false 误放行 ($rc52)" "$r52"
+printf '{"mode":"rule","tun":{"enable":true}}\n' > "$M52_VPN/api.json"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_VPN" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 0 ] && ok "52b: tun_via_default + tun.enable=true 放行" || bad "52b: tun_via_default + tun=true 失败 ($rc52)" "$r52"
+printf '{"mode":"rule","tun":{"enable":false}}\n' > "$M52_VPN/api.json"
+printf '<dictionary> {\n  HTTPSEnable : 1\n  HTTPSProxy : ::1\n}\n' > "$M52_VPN/scutil.out"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_VPN" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 0 ] && ok "52b: VPN default + tun=false + scutil 回环代理放行" || bad "52b: VPN + sysproxy 失败 ($rc52)" "$r52"
+
+M52_L3="$T52/mock_l3"
+cp -R "$M52_OK" "$M52_L3"
+rm -f "$M52_L3/ports_open"
+printf '' > "$M52_L3/pgrep.out"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_L3" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_INACTIVE_CONFIRM_REQUIRED:*"ports=0 proc=0"*) ok "52b: 无端口且 mihomo 未活拦截";; *) bad "52b: L3 空 pgrep 误放行 ($rc52)" "$r52";; esac
+printf '9981\n' > "$M52_L3/pgrep.out"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_L3" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 0 ] && ok "52b: mihomo 核心进程存活放行" || bad "52b: mihomo 存活失败 ($rc52)" "$r52"
+
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_OFF" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_INACTIVE_CONFIRM_REQUIRED:*"tun19818=0 tundflt=0 clash_tun=0 sysproxy=0 mode=unknown"*"ports=0 proc=0"*) ok "52b: 空 MOCK_DIR 全隔离宿主机并输出完整摘要";; *) bad "52b: 空 MOCK_DIR 异常 ($rc52)" "$r52";; esac
+
+# 52c: 401/403 YAML 回退、ELOOP 软链、FIFO、分块截断、多候选、内联流、JSON bool、跨来源、EIO 注入、零密钥、live HTTP/Seatbelt
+M52_401="$T52/mock_401"
+cp -R "$M52_OK" "$M52_401"
+rm -f "$M52_401/api.json"
+printf '401\n' > "$M52_401/api.status"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_INACTIVE_CONFIRM_REQUIRED:*"auth=1"*) ok "52c: 401 且无 yaml_paths Fail-Closed";; *) bad "52c: 401 空 YAML 异常 ($rc52)" "$r52";; esac
+
+# symlink (ELOOP) + ports.eperm -> eperm_l2 MUST stay 0!
+printf 'mode: rule\ntun:\n  enable: true\n' > "$T52/real_sym.yaml"
+ln -s "$T52/real_sym.yaml" "$T52/sym.yaml"
+mkfifo "$T52/fifo.yaml"
+printf '%s\n%s\n' "$T52/sym.yaml" "$T52/fifo.yaml" > "$M52_401/yaml_paths"
+printf '1\n' > "$M52_401/ports.eperm"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_INACTIVE_CONFIRM_REQUIRED:*"eperm=0/0/1"*) ok "52c: symlink(ELOOP) 与 FIFO 安全跳过且不置 eperm_l2";; *) bad "52c: symlink/FIFO 异常 ($rc52)" "$r52";; esac
+rm -f "$M52_401/ports.eperm"
+
+# >256KB YAML with secret, tun.enable: false before nodes
+python3 - "$T52/big_secret.yaml" <<'GEN52_BIG'
+import sys
+with open(sys.argv[1], "w", encoding="utf-8") as f:
+    f.write("port: 7890\nmode: 'rule' # inline\nsecret: TOP_SECRET_YAML_52C\ntun:\n  enable: false\nproxies:\n")
+    row = "  - {name: n, server: 1.2.3.4, password: PASS_SECRET_NODE}\n"
+    f.write(row * 5000)
+GEN52_BIG
+printf '%s\n' "$T52/big_secret.yaml" > "$M52_401/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>"$T52/big_err.txt"); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"mode=rule tun_enable=false"*) true;; *) false;; esac && ! printf '%s%s' "$r52" "$(cat "$T52/big_err.txt")" | grep -qE 'TOP_SECRET_YAML_52C|PASS_SECRET_NODE' && ok "52c: >256KB YAML 解析 tun=false 且零密钥泄露" || bad "52c: >256KB YAML 失败 ($rc52)" "$r52"
+printf '<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : 127.0.0.1\n}\n' > "$M52_401/scutil.out"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 0 ] && ok "52c: >256KB YAML 叠加 sysproxy 放行" || bad "52c: >256KB + sysproxy 失败 ($rc52)" "$r52"
+rm -f "$M52_401/scutil.out"
+
+# Single-line >256KB no-newline YAML
+python3 -c 'import sys; open(sys.argv[1], "wb").write(b"x" * 270000)' "$T52/single_line_270k.yaml"
+printf '%s\n' "$T52/single_line_270k.yaml" > "$M52_401/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_INACTIVE_CONFIRM_REQUIRED:*"tun_enable=truncated"*) ok "52c: 单行 >256KB 无换行 YAML 置 truncated 并拦截";; *) bad "52c: 单行 >256KB 异常 ($rc52)" "$r52";; esac
+
+# Line-cap & byte-cap truncation (tun.enable: true before mode: rule / mode: direct past cap) + 2-candidate permutations
+python3 - "$T52" <<'GEN52_TRUNC'
+import os, sys
+t = sys.argv[1]
+with open(os.path.join(t, "linecap_rule.yaml"), "w") as f:
+    f.write("tun:\n  enable: true\n" + ("# pad\n" * 500) + "mode: rule\n")
+with open(os.path.join(t, "linecap_direct.yaml"), "w") as f:
+    f.write("tun:\n  enable: true\n" + ("# pad\n" * 500) + "mode: direct\n")
+pad_line = "# " + ("p" * 1000) + "\n"
+with open(os.path.join(t, "bytecap_rule.yaml"), "w") as f:
+    f.write("tun:\n  enable: true\n" + (pad_line * 265) + "mode: rule\n")
+with open(os.path.join(t, "bytecap_direct.yaml"), "w") as f:
+    f.write("tun:\n  enable: true\n" + (pad_line * 265) + "mode: direct\n")
+with open(os.path.join(t, "good_rule.yaml"), "w") as f:
+    f.write("mode: rule\ntun:\n  enable: true\n")
+with open(os.path.join(t, "good_direct.yaml"), "w") as f:
+    f.write("mode: direct\ntun:\n  enable: true\n")
+with open(os.path.join(t, "good_tun_false.yaml"), "w") as f:
+    f.write("mode: rule\ntun:\n  enable: false\n")
+with open(os.path.join(t, "bogus_mode.yaml"), "w") as f:
+    f.write("mode: bogus\ntun:\n  enable: true\n")
+with open(os.path.join(t, "nomode_tun_false.yaml"), "w") as f:
+    f.write("tun:\n  enable: false\n")
+GEN52_TRUNC
+
+M52_APIRULE="$T52/mock_api_rule_notun"
+cp -R "$M52_OK" "$M52_APIRULE"
+printf '{"mode":"rule"}\n' > "$M52_APIRULE/api.json"
+
+for tf in linecap_rule.yaml linecap_direct.yaml bytecap_rule.yaml bytecap_direct.yaml; do
+  printf '%s\n' "$T52/$tf" > "$M52_401/yaml_paths"
+  r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+  [ "$rc52" = 1 ] && case "$r52" in *"tun_enable=truncated"*) true;; *) false;; esac || bad "52c: 401+$tf 未按 truncated 拦截 ($rc52)" "$r52"
+  printf '%s\n' "$T52/$tf" > "$M52_APIRULE/yaml_paths"
+  r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_APIRULE" codev_proxy_check 2>/dev/null); rc52=$?
+  [ "$rc52" = 1 ] && case "$r52" in *"mode=rule tun_enable=truncated"*) true;; *) false;; esac || bad "52c: api(rule)+$tf 未拦截 ($rc52)" "$r52"
+done
+ok "52c: 行上限(500)与字节上限(262,144B)截断在 401 及 api(rule) 下均置 truncated 拦截"
+
+for tf in linecap_rule.yaml bytecap_rule.yaml; do
+  printf '%s\n%s\n' "$T52/$tf" "$T52/good_rule.yaml" > "$M52_401/yaml_paths"
+  r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+  [ "$rc52" = 1 ] && case "$r52" in *"tun_enable=truncated"*) true;; *) false;; esac || bad "52c: 排列 [$tf, good] 未拦截 ($rc52)" "$r52"
+  printf '%s\n%s\n' "$T52/good_rule.yaml" "$T52/$tf" > "$M52_401/yaml_paths"
+  r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+  [ "$rc52" = 1 ] && case "$r52" in *"tun_enable=truncated"*) true;; *) false;; esac || bad "52c: 排列 [good, $tf] 未拦截 ($rc52)" "$r52"
+done
+ok "52c: 行上限/字节上限双排列 [truncated, good] 与 [good, truncated] 均拦截"
+
+# rule->direct, direct->rule, EPERM->direct, bogus_mode permutations, tun conflict permutations
+printf '%s\n%s\n' "$T52/good_rule.yaml" "$T52/good_direct.yaml" > "$M52_401/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_DIRECT_MODE:*) true;; *) false;; esac || bad "52c: rule->direct 未硬拒 ($rc52)" "$r52"
+
+printf '%s\n%s\n' "$T52/good_direct.yaml" "$T52/good_rule.yaml" > "$M52_401/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_DIRECT_MODE:*) true;; *) false;; esac || bad "52c: direct->rule 未硬拒 ($rc52)" "$r52"
+
+printf '%s\n%s\n' "$T52/good_rule.yaml" "$T52/good_direct.yaml" > "$M52_401/yaml_paths"
+printf '%s\n' "$T52/good_rule.yaml" > "$M52_401/yaml_eperm_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_DIRECT_MODE:*) ok "52c: rule->direct / direct->rule / EPERM->direct 均硬拒";; *) bad "52c: EPERM->direct 未硬拒 ($rc52)" "$r52";; esac
+rm -f "$M52_401/yaml_eperm_paths"
+
+for p1_52 in "$T52/bogus_mode.yaml" "$T52/good_rule.yaml"; do
+  if [ "$p1_52" = "$T52/bogus_mode.yaml" ]; then p2_52="$T52/good_rule.yaml"; else p2_52="$T52/bogus_mode.yaml"; fi
+  printf '%s\n%s\n' "$p1_52" "$p2_52" > "$M52_401/yaml_paths"
+  r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+  [ "$rc52" = 1 ] && case "$r52" in PROXY_INACTIVE_CONFIRM_REQUIRED:*"mode=unknown"*) true;; *) false;; esac || bad "52c: 401+[bogus, rule] 排列未拒 ($rc52)" "$r52"
+done
+ok "52c: 401 下 [mode: bogus, rule+tun=true] 双排列均拦截"
+
+printf '%s\n' "$T52/nomode_tun_false.yaml" > "$M52_APIRULE/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_APIRULE" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"tun_enable=false"*) ok "52c: api(rule)+单无 mode tun=false 拦截";; *) bad "52c: 单无 mode tun=false 未拦截 ($rc52)" "$r52";; esac
+
+printf '%s\n%s\n' "$T52/good_rule.yaml" "$T52/nomode_tun_false.yaml" > "$M52_APIRULE/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_APIRULE" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"tun_enable=false"*) true;; *) false;; esac || bad "52c: [rule+tun=true, nomode tun=false] 未拦截 ($rc52)" "$r52"
+printf '%s\n%s\n' "$T52/nomode_tun_false.yaml" "$T52/good_rule.yaml" > "$M52_APIRULE/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_APIRULE" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"tun_enable=false"*) ok "52c: [rule+tun=true, nomode tun=false] 双排列均拦截";; *) bad "52c: [nomode tun=false, rule+tun=true] 未拦截 ($rc52)" "$r52";; esac
+
+# Inline flow tun: { ... } & JSON strict bool & cross-source 6-matrix
+printf 'mode: rule\ntun: { note: "enable: true", nested: { enable: true } }\n' > "$T52/flow1.yaml"
+printf '%s\n' "$T52/flow1.yaml" > "$M52_401/yaml_paths"
+printf 'utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n' > "$M52_401/ifconfig.out"
+printf 'default            link#20            UCSg              utun3\n' > "$M52_401/netstat.out"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"tun_enable=unknown"*) ok "52c: 内联流忽略引号及 nested enable";; *) bad "52c: 内联流误解析 ($rc52)" "$r52";; esac
+
+printf 'mode: rule\ntun: { nested: { enable: true }, enable: false }\n' > "$T52/flow2.yaml"
+printf '%s\n' "$T52/flow2.yaml" > "$M52_401/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"tun_enable=false"*) ok "52c: 内联流顶层 depth=1 enable=false 命中";; *) bad "52c: 内联流 enable=false 失败 ($rc52)" "$r52";; esac
+
+printf 'mode: rule\ntun: { enable: true } # trailing enable: false\n' > "$T52/flow3.yaml"
+printf '%s\n' "$T52/flow3.yaml" > "$M52_401/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_401" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 0 ] && ok "52c: 内联流剥尾注后识别 enable=true 放行" || bad "52c: 内联流尾注失败 ($rc52)" "$r52"
+
+M52_BOOL="$T52/mock_bool"
+cp -R "$M52_VPN" "$M52_BOOL"
+rm -f "$M52_BOOL/scutil.out"
+printf '{"mode":"rule","tun":{"enable":"false"}}\n' > "$M52_BOOL/api.json"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_BOOL" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"tun_enable=unknown"*) ok "52c: JSON 字符串 \"false\" 严格视为 unknown";; *) bad "52c: JSON 非 bool 误接收 ($rc52)" "$r52";; esac
+
+M52_XS="$T52/mock_xs"
+cp -R "$M52_OK" "$M52_XS"
+printf 'utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n' > "$M52_XS/ifconfig.out"
+printf 'default            link#20            UCSg              utun3\n' > "$M52_XS/netstat.out"
+# (1) api(rule, tun=false) + yaml(rule, tun=true) -> skip YAML -> tun_enable=false
+printf '{"mode":"rule","tun":{"enable":false}}\n' > "$M52_XS/api.json"
+printf '%s\n' "$T52/good_rule.yaml" > "$M52_XS/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_XS" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"tun_enable=false"*) true;; *) false;; esac || bad "52c: xs(1) 失败 ($rc52)" "$r52"
+# (2) api(rule, tun=true) + yaml(direct) -> skip YAML -> pass
+printf '{"mode":"rule","tun":{"enable":true}}\n' > "$M52_XS/api.json"
+printf '%s\n' "$T52/good_direct.yaml" > "$M52_XS/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_XS" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 0 ] || bad "52c: xs(2) 失败 ($rc52)" "$r52"
+# (3) api(rule, tun=missing) + yaml(rule, tun=false) -> tun_enable=false
+printf '{"mode":"rule"}\n' > "$M52_XS/api.json"
+printf '%s\n' "$T52/good_tun_false.yaml" > "$M52_XS/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_XS" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"tun_enable=false"*) true;; *) false;; esac || bad "52c: xs(3) 失败 ($rc52)" "$r52"
+# (4) api(rule, tun=missing) + yaml(direct) -> PROXY_DIRECT_MODE
+printf '%s\n' "$T52/good_direct.yaml" > "$M52_XS/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_XS" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in PROXY_DIRECT_MODE:*) true;; *) false;; esac || bad "52c: xs(4) 失败 ($rc52)" "$r52"
+# (5) api(rule, tun=missing) + yaml(truncated) -> tun_enable=truncated
+printf '%s\n' "$T52/linecap_rule.yaml" > "$M52_XS/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_XS" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"tun_enable=truncated"*) true;; *) false;; esac || bad "52c: xs(5) 失败 ($rc52)" "$r52"
+# (6) api(200, mode=None, tun=false) + yaml(rule, tun=true) -> tun_enable=false
+printf '{"tun":{"enable":false}}\n' > "$M52_XS/api.json"
+printf '%s\n' "$T52/good_rule.yaml" > "$M52_XS/yaml_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_XS" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && case "$r52" in *"tun_enable=false"*) ok "52c: 跨来源合并 6 场景全通过";; *) bad "52c: xs(6) 失败 ($rc52)" "$r52";; esac
+
+# EIO injection via extracted production CODEV_PROXY_PY + st_ino routing, plus zero-secret tail & API secret & live HTTP/Seatbelt fallback
+python3 - "$LIB" "$T52" <<'CHK52_PY' && ok "52c: 生产 EIO(st_ino 路由) 双排列拦截 + 零密钥 + 回环/Seatbelt Opener 验证通过" || bad "52c: EIO/零密钥/回环 Opener 验证失败"
+import errno, http.server, io, os, sys, threading, urllib.request
+from email.message import Message
+
+lib_txt = open(sys.argv[1], encoding="utf-8").read()
+tdir = sys.argv[2]
+start_tag = "\"$py_bin\" - <<'CODEV_PROXY_PY'\n"
+end_tag = "\nCODEV_PROXY_PY\n"
+s_idx = lib_txt.index(start_tag) + len(start_tag)
+e_idx = lib_txt.index(end_tag, s_idx)
+py_src = lib_txt[s_idx:e_idx]
+ns = {"__name__": "codev_proxy_test"}
+exec(py_src, ns)
+
+# Zero-secret check on no-\n tail line & API extra fields
+tail_yaml = os.path.join(tdir, "tail_secret.yaml")
+with open(tail_yaml, "wb") as f:
+    f.write(b"mode: bogus\nsecret: TAIL_SECRET_NO_NL")
+m_sec = os.path.join(tdir, "mock_secret")
+os.makedirs(m_sec, exist_ok=True)
+with open(os.path.join(m_sec, "ifconfig.out"), "w") as f:
+    f.write("utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n")
+with open(os.path.join(m_sec, "netstat.out"), "w") as f:
+    f.write("198.18/15 utun4 UCSg utun4\n")
+with open(os.path.join(m_sec, "ports_open"), "w") as f:
+    f.write("7890\n")
+with open(os.path.join(m_sec, "api.json"), "w") as f:
+    f.write('{"secret":"API_SECRET_52C","extra":"EXTRA_SECRET"}')
+with open(os.path.join(m_sec, "yaml_paths"), "w") as f:
+    f.write(tail_yaml + "\n")
+rc, out_s, err_s = ns["_probe_clash_party"]({"CODEV_PROXY_MOCK_DIR": m_sec})
+assert rc == 1
+for tok in ("TAIL_SECRET_NO_NL", "API_SECRET_52C", "EXTRA_SECRET"):
+    assert tok not in out_s and tok not in err_s, tok
+
+# EIO injection (only target st_ino fails on chunk 2; sibling good_rule.yaml uses os.read)
+eio_tun_false = os.path.join(tdir, "eio_tun_false.yaml")
+with open(eio_tun_false, "w") as f:
+    # No mode: before EIO! >8192B padding after tun.enable: false ensures chunk 2 runs before EOF
+    f.write("tun:\n  enable: false\n" + ("# pad\n" * 1500))
+eio_notun = os.path.join(tdir, "eio_notun.yaml")
+with open(eio_notun, "w") as f:
+    f.write("port: 7890\n" + ("# pad\n" * 1500))
+good_yaml = os.path.join(tdir, "good_rule.yaml")
+
+for mode_case in ("401", "api_rule"):
+    mdir = os.path.join(tdir, f"mock_eio_{mode_case}")
+    os.makedirs(mdir, exist_ok=True)
+    with open(os.path.join(mdir, "ifconfig.out"), "w") as f:
+        f.write("utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n")
+    with open(os.path.join(mdir, "netstat.out"), "w") as f:
+        f.write("198.18/15 utun4 UCSg utun4\n")
+    with open(os.path.join(mdir, "ports_open"), "w") as f:
+        f.write("7890\n")
+    if mode_case == "401":
+        with open(os.path.join(mdir, "api.status"), "w") as f:
+            f.write("401\n")
+    else:
+        with open(os.path.join(mdir, "api.json"), "w") as f:
+            f.write('{"mode":"rule"}\n')
+
+    for target_p in (eio_tun_false, eio_notun):
+        target_ino = os.stat(target_p).st_ino
+        for pair in ([target_p, good_yaml], [good_yaml, target_p]):
+            with open(os.path.join(mdir, "yaml_paths"), "w") as f:
+                f.write("\n".join(pair) + "\n")
+            seen_calls = {}
+            def _eio_read(fd, n, _t=target_ino, _s=seen_calls):
+                ino = os.fstat(fd).st_ino
+                if ino != _t:
+                    return os.read(fd, n)
+                cnt = _s.get(fd, 0) + 1
+                _s[fd] = cnt
+                if target_p == eio_notun or cnt >= 2:
+                    raise OSError(errno.EIO, "simulated EIO")
+                return os.read(fd, n)
+            rc_e, out_e, _ = ns["_probe_clash_party"]({"CODEV_PROXY_MOCK_DIR": mdir}, read_fn=_eio_read)
+            assert rc_e == 1 and "PROXY_INACTIVE_CONFIRM_REQUIRED" in out_e, (mode_case, target_p, pair, rc_e, out_e)
+
+# Live 127.0.0.1:0 HTTP test (with Seatbelt EPERM/EACCES fallback through production _build_clash_opener)
+saved_hp = os.environ.get("http_proxy")
+os.environ["http_proxy"] = "http://127.0.0.1:19999"
+try:
+    class _H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/configs":
+                self.server.hits += 1
+                if getattr(self.server, "mode_302", False):
+                    self.send_response(302)
+                    self.send_header("Location", "http://example.com/")
+                    self.end_headers()
+                else:
+                    body = b'{"mode":"rule","tun":{"enable":true}}'
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+        def log_message(self, *args):
+            pass
+    try:
+        srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+        srv.mode_302 = False
+        srv.hits = 0
+        port = srv.server_address[1]
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            m_live = os.path.join(tdir, "mock_live")
+            os.makedirs(m_live, exist_ok=True)
+            with open(os.path.join(m_live, "ifconfig.out"), "w") as f:
+                f.write("en0: flags=8863<UP,BROADCAST,SMART,RUNNING> mtu 1500\n")
+            with open(os.path.join(m_live, "scutil.out"), "w") as f:
+                f.write("<dictionary> {\n  HTTPEnable : 1\n  HTTPProxy : 127.0.0.1\n}\n")
+            with open(os.path.join(m_live, "pgrep.out"), "w") as f:
+                f.write("4321\n")
+            with open(os.path.join(m_live, "api.live"), "w") as f:
+                f.write("1\n")
+            rc_l, out_l, _ = ns["_probe_clash_party"](
+                {"CODEV_PROXY_MOCK_DIR": m_live, "CODEV_PROXY_API_URL": f"http://127.0.0.1:{port}"}
+            )
+            if srv.hits == 0 and rc_l == 1 and "eperm=0/1/" in out_l:
+                raise PermissionError(errno.EPERM, "Seatbelt loopback connect EPERM")
+            assert srv.hits >= 1 and rc_l == 0, (srv.hits, rc_l, out_l)
+            srv.mode_302 = True
+            rc_302, out_302, _ = ns["_probe_clash_party"](
+                {"CODEV_PROXY_MOCK_DIR": m_live, "CODEV_PROXY_API_URL": f"http://127.0.0.1:{port}"}
+            )
+            assert srv.hits >= 2 and rc_302 == 1 and "PROXY_INACTIVE_CONFIRM_REQUIRED" in out_302, (srv.hits, rc_302, out_302)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+    except (OSError, urllib.error.URLError) as exc:
+        if not ns["_is_perm_errno"](exc):
+            raise
+        class _MockHTTPHandler(urllib.request.HTTPHandler):
+            def __init__(self, code, body, hdrs=None):
+                super().__init__()
+                self._code = code
+                self._body = body
+                self._hdrs = hdrs or {}
+            def http_open(self, req):
+                # ProxyHandler({}) must keep req.host on 127.0.0.1:9090, never 127.0.0.1:19999 or redirect target
+                assert req.host == "127.0.0.1:9090" and "example.com" not in req.full_url, (req.host, req.full_url)
+                m = Message()
+                for k, v in self._hdrs.items():
+                    m[k] = v
+                resp = urllib.request.addinfourl(io.BytesIO(self._body), m, req.full_url, code=self._code)
+                resp.msg = "OK"
+                return resp
+        am, at, auth, ep, unv = ns["_fetch_clash_configs"](
+            "http://127.0.0.1:9090", extra_handlers=(_MockHTTPHandler(200, b'{"mode":"rule","tun":{"enable":true}}'),)
+        )
+        assert (am, at, auth, ep, unv) == ("rule", True, False, False, False)
+        am2, at2, auth2, ep2, unv2 = ns["_fetch_clash_configs"](
+            "http://127.0.0.1:9090", extra_handlers=(_MockHTTPHandler(302, b"", {"Location": "http://example.com/"}),)
+        )
+        assert (am2, at2, auth2, ep2, unv2) == (None, None, False, False, False)
+finally:
+    if saved_hp is None:
+        os.environ.pop("http_proxy", None)
+    else:
+        os.environ["http_proxy"] = saved_hp
+CHK52_PY
+
+# 52d: Seatbelt EPERM 回退与反洗白（仅认 tun_via_198_18）
+M52_EP="$T52/mock_eperm"
+mkdir -p "$M52_EP"
+printf 'utun4: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n' > "$M52_EP/ifconfig.out"
+printf '198.18/15          utun4              UCSg              utun4\n' > "$M52_EP/netstat.out"
+printf '1\n' > "$M52_EP/route.eperm"
+printf '1\n' > "$M52_EP/api.eperm"
+printf '1\n' > "$M52_EP/ports.eperm"
+printf '3\n' > "$M52_EP/pgrep.rc"
+printf 'sysmon request failed with error: sysmond service not found\n' > "$M52_EP/pgrep.err"
+printf '%s\n' "$T52/good_rule.yaml" > "$M52_EP/yaml_paths"
+printf '%s\n' "$T52/good_rule.yaml" > "$M52_EP/yaml_eperm_paths"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_EP" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 0 ] && ok "52d: Seatbelt 全 EPERM + tun_via_198_18 回退放行" || bad "52d: Seatbelt EPERM 回退失败 ($rc52)" "$r52"
+
+printf 'utun3: flags=8051<UP,POINTOPOINT,RUNNING,MULTICAST> mtu 1500\n' > "$M52_EP/ifconfig.out"
+printf 'default            link#20            UCSg              utun3\n' > "$M52_EP/netstat.out"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_EP" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && ok "52d: Seatbelt EPERM + 仅 tun_via_default 不误放行" || bad "52d: EPERM+default 误放行 ($rc52)" "$r52"
+
+printf '1\n' > "$M52_EP/ifconfig.eperm"
+printf '1\n' > "$M52_EP/netstat.eperm"
+printf 'utun0\n' > "$M52_EP/if_nameindex"
+r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_EP" codev_proxy_check 2>/dev/null); rc52=$?
+[ "$rc52" = 1 ] && ok "52d: ifconfig/netstat EPERM + 孤立 if_nameindex utun0 不误放行" || bad "52d: 孤立 if_nameindex 误放行 ($rc52)" "$r52"
+
+# 反洗白：tun_via_198_18=1 + L3 活，可读 missing/bogus 与 EPERM 组合及 L2a EPERM/200 组合均拦截
+printf 'tun:\n  enable: true\n' > "$T52/missing_mode.yaml"
+M52_LW="$T52/mock_launder"
+cp -R "$M52_OK" "$M52_LW"
+rm -f "$M52_LW/api.json"
+printf '401\n' > "$M52_LW/api.status"
+for bad_y in "$T52/missing_mode.yaml" "$T52/bogus_mode.yaml"; do
+  printf '%s\n%s\n' "$bad_y" "$T52/good_rule.yaml" > "$M52_LW/yaml_paths"
+  printf '%s\n' "$T52/good_rule.yaml" > "$M52_LW/yaml_eperm_paths"
+  r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_LW" codev_proxy_check 2>/dev/null); rc52=$?
+  [ "$rc52" = 1 ] || bad "52d: 401+[bad,EPERM] 洗白失败 ($bad_y)" "$r52"
+  printf '%s\n%s\n' "$T52/good_rule.yaml" "$bad_y" > "$M52_LW/yaml_paths"
+  r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_LW" codev_proxy_check 2>/dev/null); rc52=$?
+  [ "$rc52" = 1 ] || bad "52d: 401+[EPERM,bad] 洗白失败 ($bad_y)" "$r52"
+done
+rm -f "$M52_LW/api.status" "$M52_LW/yaml_eperm_paths"
+printf '1\n' > "$M52_LW/api.eperm"
+for bad_y in "$T52/missing_mode.yaml" "$T52/bogus_mode.yaml"; do
+  printf '%s\n' "$bad_y" > "$M52_LW/yaml_paths"
+  r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_LW" codev_proxy_check 2>/dev/null); rc52=$?
+  [ "$rc52" = 1 ] || bad "52d: L2a EPERM + $bad_y 洗白失败" "$r52"
+done
+rm -f "$M52_LW/api.eperm"
+printf '%s\n' "$T52/good_rule.yaml" > "$M52_LW/yaml_paths"
+printf '%s\n' "$T52/good_rule.yaml" > "$M52_LW/yaml_eperm_paths"
+for bad_api in '{}' '{"mode":"bogus"}'; do
+  printf '%s\n' "$bad_api" > "$M52_LW/api.json"
+  r52=$(CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_LW" codev_proxy_check 2>/dev/null); rc52=$?
+  [ "$rc52" = 1 ] || bad "52d: HTTP 200 $bad_api + L2b EPERM 洗白失败" "$r52"
+done
+ok "52d: 可读缺失/非法配置不被 L2a/L2b EPERM 洗白放行"
+
+# 52e: 三大入口集成门禁（codev_bg_native / codev_bg_sandboxed / codev_probe）
+CD52=$(mktemp -d -t codev52cd.XXXXXX)
+BIN52="$T52/bin52"
+TD52="$T52/tmp52"
+mkdir -p "$BIN52" "$TD52"
+printf '#!/bin/sh\ntouch "%s/codex_called"\necho "## 结论\n- PASS"\n' "$T52" > "$BIN52/codex"
+printf '#!/bin/sh\ntouch "%s/reasonix_called"\necho "## 结论\n- PASS"\n' "$T52" > "$BIN52/reasonix"
+chmod +x "$BIN52/codex" "$BIN52/reasonix"
+LED52="$T52/ledger52.tsv"
+PR52="$T52/prompt52.txt"
+printf 'review prompt\n' > "$PR52"
+
+printf 'PASS\n' > "$CD52/codev-out-codex.txt"
+r_bg1=$(export CODEV_DIR="$CD52" CODEV_LEDGER="$LED52" TMPDIR="$TD52" PATH="$BIN52:$PATH" CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_OFF"; codev_bg_native codex codex exec "$(cat "$PR52")" -s read-only -c 'approval_policy="never"' 2>&1); rc_bg1=$?
+[ "$rc_bg1" = 1 ] && [ ! -s "$CD52/codev-out-codex.txt" ] && [ ! -e "$T52/codex_called" ] && case "$r_bg1" in *"⛔ codex 未启动"*PROXY_INACTIVE_CONFIRM_REQUIRED*) true;; *) false;; esac && ok "52e: codev_bg_native 拦截且清空旧 stdout 并零调用 CLI" || bad "52e: bg_native 未清空或未拦截 ($rc_bg1)" "$r_bg1"
+
+printf 'PASS\n' > "$CD52/codev-out-reasonix.txt"
+r_bg2=$(export CODEV_DIR="$CD52" CODEV_LEDGER="$LED52" TMPDIR="$TD52" PATH="$BIN52:$PATH" CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_DIR"; codev_bg_sandboxed reasonix reasonix run "$(cat "$PR52")" --effort high --permission-mode read-only -p 2>&1); rc_bg2=$?
+[ "$rc_bg2" = 1 ] && [ ! -s "$CD52/codev-out-reasonix.txt" ] && [ ! -e "$T52/reasonix_called" ] && [ ! -e "$LED52" ] && [ -z "$(find "$TD52" -maxdepth 1 -name 'codev-sbox.*' 2>/dev/null)" ] && case "$r_bg2" in *"⛔ reasonix 未启动"*PROXY_DIRECT_MODE*) true;; *) false;; esac && ok "52e: codev_bg_sandboxed direct 模式拦截、清旧输出、无沙盒残留与零账本" || bad "52e: bg_sandboxed direct 拦截异常 ($rc_bg2)" "$r_bg2"
+
+r_noto=$(export CODEV_DIR="$CD52" CODEV_LEDGER="$LED52" TMPDIR="$TD52" PATH="$BIN52:$PATH" CODEV_TO="" CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_OFF"; codev_bg_native codex codex exec "$(cat "$PR52")" -s read-only -c 'approval_policy="never"' 2>&1); rc_noto=$?
+[ "$rc_noto" = 1 ] && case "$r_noto" in *"⛔ codex 未启动"*) true;; *) false;; esac && ok "52e: 缺 CODEV_TO 时仍先于 ⏭ 跳过执行代理预检拦截" || bad "52e: 缺 CODEV_TO 未先拦截 ($rc_noto)" "$r_noto"
+
+printf 'KEEP_ME\n' > "$CD52/codev-out-codex.txt"
+r_pb_blk=$(export CODEV_DIR="$CD52" CODEV_LEDGER="$LED52" TMPDIR="$TD52" PATH="$BIN52:$PATH" CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_OFF"; codev_probe 2>&1); rc_pb_blk=$?
+[ "$rc_pb_blk" = 1 ] && [ "$(cat "$CD52/codev-out-codex.txt")" = "KEEP_ME" ] && [ ! -e "$LED52" ] && case "$r_pb_blk" in *"OK   "*|*"MISS "*) false;; *"⛔ 外部评审代理预检未通过"*) true;; *) false;; esac && ok "52e: codev_probe 拦截保留既有 codev-out-*.txt、零 OK/MISS 且零账本" || bad "52e: codev_probe 拦截异常 ($rc_pb_blk)" "$r_pb_blk"
+
+r_pb_ok=$(export CODEV_DIR="$CD52" CODEV_LEDGER="$LED52" TMPDIR="$TD52" PATH="$BIN52:$PATH" CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_OK"; codev_probe 2>/dev/null); rc_pb_ok=$?
+[ "$rc_pb_ok" = 0 ] && case "$r_pb_ok" in *"OK   codex"*) true;; *) false;; esac && ok "52e: codev_probe 活跃代理放行输出 OK" || bad "52e: codev_probe 放行异常 ($rc_pb_ok)" "$r_pb_ok"
+
+(
+  export CODEV_DIR="$CD52" CODEV_LEDGER="$LED52" TMPDIR="$TD52" PATH="$BIN52:$PATH" CODEV_PROXY_GUARD=auto CODEV_PROXY_MOCK_DIR="$M52_OFF"
+  CODEV_ALLOW_DIRECT_ONCE=1 codev_bg_native codex codex exec "$(cat "$PR52")" -s read-only -c 'approval_policy="never"' >"$T52/seq1.out" 2>"$T52/seq1.err"
+  printf '%s' "$?" >"$T52/seq1.rc"
+  codev_bg_native codex codex exec "$(cat "$PR52")" -s read-only -c 'approval_policy="never"' >"$T52/seq2.out" 2>&1
+  printf '%s' "$?" >"$T52/seq2.rc"
+)
+r_seq1=$(cat "$T52/seq1.out"); rc_seq1=$(cat "$T52/seq1.rc")
+r_seq2=$(cat "$T52/seq2.out"); rc_seq2=$(cat "$T52/seq2.rc")
+[ "$rc_seq1" = 0 ] && grep -q 'CODEV_ALLOW_DIRECT_ONCE=1 已启用' "$T52/seq1.err" && case "$r_seq1" in *"✔ codex 完成"*) true;; *) false;; esac && [ "$rc_seq2" = 1 ] && [ ! -s "$CD52/codev-out-codex.txt" ] && case "$r_seq2" in *"⛔ codex 未启动"*) true;; *) false;; esac && ok "52e: 单次 ALLOW_DIRECT_ONCE 前缀仅生效一次，第二次同 shell 调用恢复拦截" || bad "52e: 单次前缀泄漏或二次未拦截 (rc1=$rc_seq1, rc2=$rc_seq2)" "$r_seq1 / $r_seq2"
+
+rm -rf "$T52" "$CD52"
 
 chmod -R u+w "$CODEV_DIR" 2>/dev/null; rm -rf "$CODEV_DIR"   # 母本是 a-w 的，先恢复写权限
 echo; echo "pass=$pass fail=$fail"

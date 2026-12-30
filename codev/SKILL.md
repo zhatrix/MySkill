@@ -81,10 +81,17 @@ cp "<SKILL_DIR>/bin/codev-lib.sh" "$CODEV_DIR/codev-lib.sh" \
 chmod 600 "$CODEV_DIR/codev-lib.sh"
 source "$CODEV_DIR/codev-lib.sh" || { echo "FATAL: source 库失败"; exit 1; }
 echo "会话目录：$CODEV_DIR"   # ← 记住这个字面路径：后续每个后台调用都用它 source 库、读输出
-codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAILED）+ 每个 agent 的【近期 3 次结果】
+codev_probe        # 先 codev_sbox_gc 回收残留沙盒，再做 Clash Party 代理预检（codev_proxy_check，失败则中止），
+                   # 通过后列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAILED）+ 每个 agent 的【近期 3 次结果】
                    # （跨会话账本，类别 ok/quota/auth/turns/timeout/empty/error）+ timeout 与 CODEV_TIMEOUT
-                   # 顺带 codev_sbox_gc：回收上一轮进程被杀时漏下的沙盒（里面有仓库副本，会堆磁盘）
 ```
+
+- **Clash Party 代理预检（Fail-Closed）**：`codev_probe`、`codev_bg_sandboxed`、`codev_bg_native` 默认执行 `codev_proxy_check`
+  （`CODEV_PROXY_GUARD=auto|clash_party`，`CODEV_PROXY_API_URL` 仅接受回环 URL，`off` 仅限无外网离线测试夹具）。
+  若返回 `PROXY_INACTIVE_CONFIRM_REQUIRED`、`PROXY_DIRECT_MODE`、`PROXY_GUARD_INVALID_CONFIG`、`PROXY_INVALID_API_URL`
+  或 `PROXY_PYTHON3_UNAVAILABLE`，**必须立即停下**并向用户汇报原因，由用户决定先启动/切换 Clash Party 代理还是显式授权单次直连。
+  **严禁**模型自主以 `CODEV_ALLOW_DIRECT_ONCE=1` 或 `CODEV_PROXY_GUARD=off` 绕过；仅在用户明确批准后，方可在**单次调用前以 shell 前缀**传入
+  `CODEV_ALLOW_DIRECT_ONCE=1 codev_probe` 或 `CODEV_ALLOW_DIRECT_ONCE=1 codev_bg_* ...`（禁止持久 `export`，也禁止塞进被包 CLI 的 `env ...` argv）。
 
 - **近期结果账本**（`~/.local/state/codev/ledger.tsv`，库自动记）是选 agent 的第一依据：某 agent 最近
   两次都是 `quota`/`auth` → 默认不放进推荐组合，只在用户点名时才用并提前说明"上次是额度耗尽/过载"（`quota` 同时覆盖
@@ -296,7 +303,7 @@ codev_bg_sandboxed reasonix reasonix run "$(cat "$PROMPT")" --effort high --perm
   **点名 3-8 个最关键论断**（文件/函数/表名）让它核实，其余凭文本判断；这条对所有 agent 通用，不只 codebuddy；
 - **reasonix 加 `--metrics "$CODEV_DIR/codev-metrics-reasonix.json"`**（实测可用），E 呈现时才有 token/成本；
 - **模型名进账本**：每个后台调用里 `export CODEV_MODEL_<agent>=<模型>`（或写入 `$CODEV_DIR/<agent>-model` 作为跨 subshell 回退，值取自 `-m/--model` 或该 CLI 的默认模型；codex/metrics/AGY transcript 也可自动回填，显式 env 最优先）。没设且不可回填才记 `unknown`；
-- **无 timeout 时**：`codev_bg_*` 会自动跳过该 agent（后台裸跑=永久挂起）并清空其旧输出文件；确要它参与就改前台串行或装 coreutils；
+- **代理预检与无 timeout 时**：`codev_bg_*` 调用 `codev_prepare_call` 清空旧 stdout/stderr 与陈旧 `-t0`/`-model` 后，**先于 `CODEV_TO` 跳过判定**执行 `codev_proxy_check`；预检未过立即报 `⛔ <agent> 未启动`（返回 1），通过后再检查 timeout（无 timeout 时自动跳过该 agent，后台裸跑=永久挂起；确要参与就改前台串行或装 coreutils）；
 - **只读隔离**：codex/gemini 用 `codev_bg_native`（沙盒级只读，在真实仓库根跑，可并行）；
   reasonix/qoderclicn/opencode/codebuddy/pi/grok/kimi/dsh 用 `codev_bg_sandboxed`（隔离沙盒 + `./repo` 只读副本，
   见 agents.md (a)/(a')/(b)）；
@@ -307,8 +314,12 @@ codev_bg_sandboxed reasonix reasonix run "$(cat "$PROMPT")" --effort high --perm
 reasonix ≈ 12 分钟、pi ≈ 13 分钟、self/check ≈ 13 分钟（G1/G2 是每轮最慢的一环，最长见过 50 分钟）；核实型任务按 1.5 倍估。
 超过预期又没通知：`Monitor` 盯输出文件，别 `sleep`（宿主会拦）。
 
-**⛔ 未启动**：`codev_bg_sandboxed` 打出 `⛔ <agent> 未启动：母本与已扫描版本不一致` 表示工作区在 secret 扫描之后被改过——
-它**不会**退回空目录硬跑（9/15 实测一整轮 codebuddy + pi 就这样白跑），你必须重跑 2B 第 3 步扫描并钉住新母本后再发这一家。
+**⛔ 未启动**：
+- `codev_bg_sandboxed` / `codev_bg_native` 打出 `⛔ <agent> 未启动：... PROXY_*`（如 `PROXY_INACTIVE_CONFIRM_REQUIRED` 或 `PROXY_DIRECT_MODE`）
+  表示 Clash Party 代理预检拦截——**必须立刻停下并通过 `AskUserQuestion` 向用户确认**是先恢复 Clash Party（非 `direct` 模式且 TUN/回环系统代理生效），
+  还是由用户明确授权后仅以**单次命令前缀** `CODEV_ALLOW_DIRECT_ONCE=1 codev_bg_* ...` 直连放行；严禁模型自行绕过或持久化 `export`（同 Step 0 铁律）。
+- `codev_bg_sandboxed` 打出 `⛔ <agent> 未启动：母本与已扫描版本不一致` 表示工作区在 secret 扫描之后被改过——
+  它**不会**退回空目录硬跑（9/15 实测一整轮 codebuddy + pi 就这样白跑），你必须重跑 2B 第 3 步扫描并钉住新母本后再发这一家。
 
 **收集**：收到完成通知 → **先看任务 stdout 里 `codev_report` 的翻牌行，再读输出文件**。翻牌分七类：
 `✔ 完成` / `⏭ 超时` / `⛔ 额度/限流` / `⛔ 鉴权失败` / `⚠️ turn 预算耗尽` / `⚠️ 空输出` / `⚠️ 非零退出`，

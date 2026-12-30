@@ -92,6 +92,9 @@ CODEV_FINDINGS="${CODEV_FINDINGS:-${XDG_STATE_HOME:-$HOME/.local/state}/codev/fi
 # "谁提出、谁采纳、谁存疑、各自给的级别和修法"在那里根本存不下，事后回看只剩一个合成结论。
 # opinions.tsv 保留每位主体的原始立场，codev_opinions 按问题回放，并据此判断组是否真的达成一致。
 CODEV_OPINIONS="${CODEV_OPINIONS:-${XDG_STATE_HOME:-$HOME/.local/state}/codev/opinions.tsv}"
+# Clash Party 外部评审前置代理守卫配置（auto|clash_party|off；仅在 codev_proxy_check 调用时读取生效，source 阶段零外部命令）。
+CODEV_PROXY_GUARD="${CODEV_PROXY_GUARD:-auto}"
+CODEV_PROXY_API_URL="${CODEV_PROXY_API_URL:-http://127.0.0.1:9090}"
 
 # codev_run <cmd...> — 超时封装。取代 `$TP <cmd>` 变量前缀：
 # zsh 不对无引号变量做词拆分，`$TP cmd`（TP="/path/timeout 600"）会被当成名为
@@ -2353,6 +2356,947 @@ codev_prepare_call() {
   ) || { echo "⚠️ 无法准备 $agent 的输出/计量文件，未启动调用" >&2; return 1; }
 }
 
+# codev_proxy_check — Clash Party 三层零密钥代理预检（L1 接管 -> L2a 回环 /configs -> L2b 分块 YAML -> L2c Seatbelt EPERM -> L3 端口/内核）。
+# 正常放行静默返回 0（0B stdout）；CODEV_ALLOW_DIRECT_ONCE=1 时仅向 stderr 打印横幅并返回 0；
+# 拦截或配置非法时向 stdout 打印单行脱敏 PROXY_* 诊断并返回 1。
+codev_proxy_check() {
+  local guard_mode="${CODEV_PROXY_GUARD:-auto}"
+  case "$guard_mode" in
+    off) return 0 ;;
+    auto|clash_party) ;;
+    *)
+      local rest="$guard_mode" clean="" next="" ch="" n=0
+      while [ -n "$rest" ] && [ "$n" -lt 32 ]; do
+        next="${rest#?}"
+        ch="${rest%"$next"}"
+        rest="$next"
+        case "$ch" in
+          [[:cntrl:]]) ;;
+          *) clean="${clean}${ch}"; n=$((n + 1)) ;;
+        esac
+      done
+      printf 'PROXY_GUARD_INVALID_CONFIG: 非法 CODEV_PROXY_GUARD=%s（仅支持 auto|clash_party|off）\n' "$clean"
+      return 1
+      ;;
+  esac
+
+  local py_out="" py_rc=0 py_bin="" cand_py=""
+  py_out=$(
+    umask 077
+    codev_augment_subshell_path
+    py_bin=$(command -v python3 2>/dev/null || true)
+    if [ -z "$py_bin" ] || { [ "$py_bin" = "/usr/bin/python3" ] && ! "$py_bin" -c 'import sys' >/dev/null 2>&1; }; then
+      for cand_py in "/opt/homebrew/bin/python3" "/usr/local/bin/python3"; do
+        if [ -x "$cand_py" ] && "$cand_py" -c 'import sys' >/dev/null 2>&1; then
+          py_bin="$cand_py"
+          break
+        fi
+      done
+    fi
+    if [ -z "$py_bin" ] || ! "$py_bin" -c 'import sys' >/dev/null 2>&1; then
+      printf 'PROXY_PYTHON3_UNAVAILABLE: 未检测到可用 python3\n'
+      exit 1
+    fi
+    export CODEV_PROXY_GUARD="$guard_mode"
+    export CODEV_PROXY_API_URL="${CODEV_PROXY_API_URL:-}"
+    export CODEV_ALLOW_DIRECT_ONCE="${CODEV_ALLOW_DIRECT_ONCE:-}"
+    export CODEV_PROXY_MOCK_DIR="${CODEV_PROXY_MOCK_DIR:-}"
+    "$py_bin" - <<'CODEV_PROXY_PY'
+from __future__ import annotations
+
+import errno
+import ipaddress
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import stat
+import subprocess
+import sys
+from typing import Any, Callable, Mapping, Sequence
+import urllib.error
+from urllib.parse import urlsplit
+import urllib.request
+
+VALID_CLASH_MODES = frozenset({"rule", "global", "direct", "script"})
+_L1_IFCONFIG_UTUN_RE = re.compile(r"^(utun[0-9]+):.*<([^>]*)>")
+_L1_ROUTE_IF_RE = re.compile(r"^\s*interface:\s*(\S+)")
+_L2_API_MAX_BYTES = 65_536
+_L2_YAML_MAX_BYTES = 262_144
+_L2_YAML_MAX_LINES = 500
+_CMD_TIMEOUT_S = 2.0
+_API_TIMEOUT_S = 0.5
+_PORT_TIMEOUT_S = 0.3
+_MIXED_PORTS = (7890, 7897)
+_PGREP_EPERM_RE = re.compile(
+    r"sysmon request failed|Cannot get process list|Operation not permitted|Permission denied",
+    re.IGNORECASE,
+)
+_PERM_ERR_TEXT_RE = re.compile(
+    r"Operation not permitted|Permission denied",
+    re.IGNORECASE,
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, f"HTTP redirect disabled ({code})", headers, fp)
+
+
+def _is_perm_errno(exc: BaseException | None) -> bool:
+    cur: BaseException | None = exc
+    seen: set[int] = set()
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, PermissionError):
+            return True
+        if isinstance(cur, OSError) and getattr(cur, "errno", None) in (errno.EPERM, errno.EACCES):
+            return True
+        cur = getattr(cur, "reason", None) if hasattr(cur, "reason") else cur.__cause__
+    return False
+
+
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    norm = str(host).strip().strip("[]").lower()
+    if norm in ("localhost", "127.0.0.1", "::1"):
+        return True
+    try:
+        return ipaddress.ip_address(norm).is_loopback
+    except ValueError:
+        return False
+
+
+def _sanitize_url_error_hint(raw: str) -> str:
+    if "@" in raw:
+        return "credentials/userinfo redacted"
+    cleaned = "".join(ch for ch in raw if not ch.isspace() and 32 <= ord(ch) != 127)
+    return cleaned[:48] if cleaned else "invalid"
+
+
+def _validate_api_url(raw_url: str | None) -> str:
+    raw = "" if raw_url is None else str(raw_url)
+    if raw == "":
+        return "http://127.0.0.1:9090"
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+        raise ValueError("PROXY_INVALID_API_URL: 拒绝含空白或控制符的 CODEV_PROXY_API_URL")
+    try:
+        parsed = urlsplit(raw)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"PROXY_INVALID_API_URL: 非法 CODEV_PROXY_API_URL ({_sanitize_url_error_hint(raw)})") from exc
+
+    if parsed.username is not None or parsed.password is not None or "@" in raw:
+        raise ValueError("PROXY_INVALID_API_URL: 拒绝含凭据或 @ 的 CODEV_PROXY_API_URL")
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"PROXY_INVALID_API_URL: 非法协议 ({_sanitize_url_error_hint(raw)})")
+    if parsed.query != "" or parsed.fragment != "" or parsed.path not in ("", "/"):
+        raise ValueError(f"PROXY_INVALID_API_URL: 仅允许根路径回环 URL ({_sanitize_url_error_hint(raw)})")
+    if parsed.netloc.endswith(":"):
+        raise ValueError(f"PROXY_INVALID_API_URL: 空端口 ({_sanitize_url_error_hint(raw)})")
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"PROXY_INVALID_API_URL: 端口越界 ({_sanitize_url_error_hint(raw)})")
+    if not _is_loopback_host(parsed.hostname):
+        raise ValueError(f"PROXY_INVALID_API_URL: 拒绝非回环主机 ({_sanitize_url_error_hint(raw)})")
+    return f"{parsed.scheme.lower()}://{parsed.netloc}".rstrip("/")
+
+
+def _resolve_sys_cmd(cmd_name: str) -> str | None:
+    found = shutil.which(cmd_name)
+    if found:
+        return found
+    for prefix in ("/sbin", "/usr/sbin", "/usr/bin", "/bin"):
+        cand = f"{prefix}/{cmd_name}"
+        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _run_sys_cmd(cmd_name: str, argv: Sequence[str], mock_dir: str | None) -> tuple[int, str, str, bool]:
+    if mock_dir:
+        mdir = Path(mock_dir)
+        ep_file = mdir / f"{cmd_name}.eperm"
+        if ep_file.is_file():
+            try:
+                if ep_file.read_text(encoding="utf-8", errors="replace").strip():
+                    return (1, "", "", True)
+            except OSError:
+                return (1, "", "", False)
+        out_file = mdir / f"{cmd_name}.out"
+        err_file = mdir / f"{cmd_name}.err"
+        rc_file = mdir / f"{cmd_name}.rc"
+        out_txt = ""
+        err_txt = ""
+        if out_file.is_file():
+            try:
+                out_txt = out_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                out_txt = ""
+        if err_file.is_file():
+            try:
+                err_txt = err_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                err_txt = ""
+        if rc_file.is_file():
+            try:
+                rc = int(rc_file.read_text(encoding="utf-8", errors="replace").strip())
+            except (OSError, ValueError):
+                rc = 1
+        elif out_file.is_file():
+            if cmd_name == "pgrep":
+                rc = 0 if out_txt.strip() else 1
+            else:
+                rc = 0
+        else:
+            rc = 1
+        return (rc, out_txt, err_txt, False)
+
+    exe = _resolve_sys_cmd(cmd_name)
+    if not exe:
+        return (1, "", "", False)
+    try:
+        res = subprocess.run(
+            [exe, *argv],
+            capture_output=True,
+            text=True,
+            timeout=_CMD_TIMEOUT_S,
+            check=False,
+        )
+        return (int(res.returncode), res.stdout or "", res.stderr or "", False)
+    except OSError as exc:
+        if _is_perm_errno(exc):
+            return (1, "", "", True)
+        return (1, "", "", False)
+    except subprocess.TimeoutExpired:
+        return (1, "", "", False)
+
+
+def _check_scutil_loopback_proxy(output: str) -> bool:
+    kv: dict[str, str] = {}
+    allowed_keys = frozenset({"HTTPEnable", "HTTPProxy", "HTTPSEnable", "HTTPSProxy", "SOCKSEnable", "SOCKSProxy"})
+    for line in output.splitlines():
+        if ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        ks = k.strip()
+        if ks in allowed_keys:
+            kv[ks] = v.strip()
+    for enable_k, host_k in (
+        ("HTTPEnable", "HTTPProxy"),
+        ("HTTPSEnable", "HTTPSProxy"),
+        ("SOCKSEnable", "SOCKSProxy"),
+    ):
+        if kv.get(enable_k) == "1" and _is_loopback_host(kv.get(host_k)):
+            return True
+    return False
+
+
+def _probe_l1(mock_dir: str | None) -> tuple[bool, bool, bool, bool, bool]:
+    active_utuns: set[str] = set()
+    tun_via_198_18 = False
+    tun_via_default = False
+    sysproxy_active = False
+    eperm_l1 = False
+
+    rc_if, out_if, err_if, ep_if = _run_sys_cmd("ifconfig", [], mock_dir)
+    if ep_if or _PERM_ERR_TEXT_RE.search(err_if):
+        eperm_l1 = True
+    elif rc_if == 0:
+        for line in out_if.splitlines():
+            m = _L1_IFCONFIG_UTUN_RE.match(line)
+            if m:
+                flags = {tok.strip().upper() for tok in m.group(2).split(",") if tok.strip()}
+                if "UP" in flags and "RUNNING" in flags:
+                    active_utuns.add(m.group(1))
+
+    rc_ns, out_ns, err_ns, ep_ns = _run_sys_cmd("netstat", ["-rn", "-f", "inet"], mock_dir)
+    if ep_ns or _PERM_ERR_TEXT_RE.search(err_ns):
+        eperm_l1 = True
+    elif rc_ns == 0 and active_utuns:
+        for line in out_ns.splitlines():
+            cols = line.split()
+            if len(cols) >= 4 and any(tok in active_utuns for tok in cols[1:]):
+                dest = cols[0]
+                if dest == "198.18" or dest.startswith("198.18.") or dest.startswith("198.18/"):
+                    tun_via_198_18 = True
+                if dest in ("default", "0/1", "128.0/1", "0.0.0.0/0"):
+                    tun_via_default = True
+
+    rc_rt, out_rt, err_rt, ep_rt = _run_sys_cmd("route", ["-n", "get", "default"], mock_dir)
+    if ep_rt or _PERM_ERR_TEXT_RE.search(err_rt):
+        eperm_l1 = True
+    elif rc_rt == 0 and active_utuns:
+        for line in out_rt.splitlines():
+            m = _L1_ROUTE_IF_RE.match(line)
+            if m and m.group(1) in active_utuns:
+                tun_via_default = True
+                break
+
+    rc_sc, out_sc, err_sc, ep_sc = _run_sys_cmd("scutil", ["--proxy"], mock_dir)
+    if ep_sc or _PERM_ERR_TEXT_RE.search(err_sc):
+        eperm_l1 = True
+    elif rc_sc == 0:
+        sysproxy_active = _check_scutil_loopback_proxy(out_sc)
+
+    kernel_utun_present = False
+    if eperm_l1:
+        if mock_dir:
+            if_file = Path(mock_dir) / "if_nameindex"
+            if if_file.is_file():
+                try:
+                    for ln in if_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                        if ln.strip().startswith("utun"):
+                            kernel_utun_present = True
+                            break
+                except OSError:
+                    pass
+        else:
+            try:
+                kernel_utun_present = any(str(if_name).startswith("utun") for _idx, if_name in socket.if_nameindex())
+            except OSError:
+                pass
+
+    return (tun_via_198_18, tun_via_default, sysproxy_active, eperm_l1, kernel_utun_present)
+
+
+def _build_clash_opener(*extra_handlers: Any) -> Any:
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _NoRedirectHandler(),
+        *extra_handlers,
+    )
+
+
+def _parse_api_configs_bytes(raw_bytes: bytes) -> tuple[str | None, bool | None, bool]:
+    if len(raw_bytes) > _L2_API_MAX_BYTES:
+        return (None, None, True)
+    try:
+        api_doc = json.loads(raw_bytes.decode("utf-8")) if raw_bytes else {}
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return (None, None, True)
+    if not isinstance(api_doc, dict):
+        return (None, None, True)
+    raw_mode = api_doc.get("mode")
+    api_mode: str | None = None
+    if isinstance(raw_mode, str):
+        cand = raw_mode.strip().lower()
+        if cand in VALID_CLASH_MODES:
+            api_mode = cand
+    api_tun_enable: bool | None = None
+    tun_obj = api_doc.get("tun")
+    if isinstance(tun_obj, dict) and "enable" in tun_obj:
+        raw_te = tun_obj.get("enable")
+        if type(raw_te) is bool:
+            api_tun_enable = raw_te
+    return (api_mode, api_tun_enable, api_mode is None)
+
+
+def _fetch_clash_configs(
+    api_url: str,
+    *,
+    opener_factory: Callable[..., Any] | None = None,
+    extra_handlers: Sequence[Any] = (),
+    mock_dir: str | None = None,
+) -> tuple[str | None, bool | None, bool, bool, bool]:
+    use_live = True
+    if mock_dir:
+        mdir = Path(mock_dir)
+        live_file = mdir / "api.live"
+        use_live = live_file.is_file() and live_file.read_text(encoding="utf-8", errors="replace").strip() == "1"
+        if not use_live:
+            ep_file = mdir / "api.eperm"
+            if ep_file.is_file() and ep_file.read_text(encoding="utf-8", errors="replace").strip():
+                return (None, None, False, True, False)
+            err_file = mdir / "api.error"
+            if err_file.is_file() and err_file.read_text(encoding="utf-8", errors="replace").strip():
+                return (None, None, False, False, False)
+            st_file = mdir / "api.status"
+            js_file = mdir / "api.json"
+            if st_file.is_file():
+                try:
+                    status = int(st_file.read_text(encoding="utf-8", errors="replace").strip())
+                except (OSError, ValueError):
+                    return (None, None, False, False, False)
+            elif js_file.is_file():
+                status = 200
+            else:
+                return (None, None, False, False, False)
+            if status in (401, 403):
+                return (None, None, True, False, False)
+            if status != 200:
+                return (None, None, False, False, False)
+            raw_bytes = js_file.read_bytes()[: _L2_API_MAX_BYTES + 1] if js_file.is_file() else b""
+            api_mode, api_tun_enable, unverified = _parse_api_configs_bytes(raw_bytes)
+            return (api_mode, api_tun_enable, False, False, unverified)
+
+    factory = opener_factory if opener_factory is not None else _build_clash_opener
+    opener = factory(*extra_handlers) if extra_handlers else factory()
+    req = urllib.request.Request(f"{api_url}/configs", method="GET", headers={"Accept": "application/json"})
+    try:
+        with opener.open(req, timeout=_API_TIMEOUT_S) as resp:
+            status = int(getattr(resp, "status", 200) or 200)
+            if status in (401, 403):
+                return (None, None, True, False, False)
+            if status != 200:
+                return (None, None, False, False, False)
+            raw_bytes = resp.read(_L2_API_MAX_BYTES + 1)
+        api_mode, api_tun_enable, unverified = _parse_api_configs_bytes(raw_bytes)
+        return (api_mode, api_tun_enable, False, False, unverified)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            return (None, None, True, False, False)
+        return (None, None, False, False, False)
+    except Exception as exc:
+        if _is_perm_errno(exc):
+            return (None, None, False, True, False)
+        http_code = getattr(exc, "code", None)
+        if http_code in (401, 403):
+            return (None, None, True, False, False)
+        return (None, None, False, False, False)
+
+
+def _parse_yaml_mode_bytes(raw_val: bytes) -> str:
+    try:
+        s = raw_val.decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return "invalid"
+    if not s:
+        return "invalid"
+    if s[0] in ("'", '"'):
+        q = s[0]
+        end_idx = s.find(q, 1)
+        if end_idx == -1:
+            return "invalid"
+        tail = s[end_idx + 1 :].strip()
+        if tail and not tail.startswith("#"):
+            return "invalid"
+        cand = s[1:end_idx].strip().lower()
+    else:
+        cand = s.split("#", 1)[0].strip().lower()
+    return cand if cand in VALID_CLASH_MODES else "invalid"
+
+
+def _parse_yaml_bool_bytes(raw_val: bytes) -> bool | None:
+    try:
+        s = raw_val.decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return None
+    if not s:
+        return None
+    if s[0] in ("'", '"'):
+        q = s[0]
+        end_idx = s.find(q, 1)
+        if end_idx == -1:
+            return None
+        tail = s[end_idx + 1 :].strip()
+        if tail and not tail.startswith("#"):
+            return None
+        cand = s[1:end_idx].strip().lower()
+    else:
+        cand = s.split("#", 1)[0].strip().lower()
+    if cand == "true":
+        return True
+    if cand == "false":
+        return False
+    return None
+
+
+def _parse_inline_tun_flow(raw_after_colon: bytes) -> bool | None:
+    if len(raw_after_colon) > 128:
+        return None
+    try:
+        s = raw_after_colon.decode("utf-8", errors="ignore").strip()
+    except Exception:
+        return None
+    if not s.startswith("{"):
+        return None
+
+    # Find matching closing brace while ignoring braces inside quotes
+    depth = 0
+    in_quote: str | None = None
+    escaped = False
+    end_brace = -1
+    for idx, ch in enumerate(s):
+        if in_quote is not None:
+            if in_quote == '"' and escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                end_brace = idx
+                break
+    if end_brace <= 0:
+        return None
+
+    trailing = s[end_brace + 1 :].strip()
+    if trailing and not trailing.startswith("#"):
+        return None
+
+    inner = s[1:end_brace]
+    entries: list[str] = []
+    cur: list[str] = []
+    depth = 1
+    in_quote = None
+    escaped = False
+    for ch in inner:
+        if in_quote is not None:
+            cur.append(ch)
+            if in_quote == '"' and escaped:
+                escaped = False
+            elif in_quote == '"' and ch == "\\":
+                escaped = True
+            elif ch == in_quote:
+                in_quote = None
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            cur.append(ch)
+        elif ch in ("{", "["):
+            depth += 1
+            cur.append(ch)
+        elif ch in ("}", "]"):
+            depth -= 1
+            cur.append(ch)
+        elif ch == "," and depth == 1:
+            entries.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        entries.append("".join(cur))
+
+    found_val: bool | None = None
+    for entry in entries:
+        m = re.match(r"^\s*enable\s*:\s*(.*)$", entry)
+        if m:
+            parsed_b = _parse_yaml_bool_bytes(m.group(1).encode("utf-8"))
+            if parsed_b is not None:
+                found_val = parsed_b
+    return found_val
+
+
+def _read_mihomo_yaml(
+    ypath: Path,
+    *,
+    read_fn: Callable[[int, int], bytes] = os.read,
+    eperm_paths: set[str] | None = None,
+) -> tuple[str | None, bool | None, bool, bool, bool] | None:
+    if eperm_paths and str(ypath) in eperm_paths:
+        return (None, None, True, False, False)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NOCTTY", 0)
+    )
+    try:
+        fd = os.open(str(ypath), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        if _is_perm_errno(exc):
+            return (None, None, True, False, False)
+        if getattr(exc, "errno", None) in (
+            errno.ELOOP,
+            errno.ENXIO,
+            errno.EISDIR,
+            errno.ENOTDIR,
+        ):
+            return None
+        return ("invalid", None, False, True, True)
+
+    y_mode: str | None = None
+    y_tun: bool | None = None
+    y_truncated = False
+    in_tun = False
+    tun_child_indent: int | None = None
+
+    def _process_complete_line(raw_line: bytes) -> bool:
+        nonlocal y_mode, y_tun, in_tun, tun_child_indent
+        line = raw_line.rstrip(b"\r")
+        stripped = line.lstrip(b" ")
+        if not stripped or stripped.startswith(b"#") or line.startswith(b"\t"):
+            return False
+        indent = len(line) - len(stripped)
+        if indent == 0:
+            in_tun = False
+            tun_child_indent = None
+            if stripped.startswith(b"mode:"):
+                val = _parse_yaml_mode_bytes(stripped[5:])
+                if y_mode != "direct":
+                    y_mode = val
+            elif stripped.startswith(b"tun:"):
+                after_colon = stripped[4:].strip()
+                if not after_colon or after_colon.startswith(b"#"):
+                    in_tun = True
+                    tun_child_indent = None
+                elif after_colon.startswith(b"{"):
+                    flow_val = _parse_inline_tun_flow(after_colon)
+                    if flow_val is not None:
+                        y_tun = flow_val
+        elif in_tun:
+            if tun_child_indent is None:
+                tun_child_indent = indent
+            elif indent < tun_child_indent:
+                in_tun = False
+                tun_child_indent = None
+                return False
+            if indent == tun_child_indent and stripped.startswith(b"enable:"):
+                bval = _parse_yaml_bool_bytes(stripped[7:])
+                if bval is not None:
+                    y_tun = bval
+
+        if y_mode == "direct":
+            return True
+        if y_mode in ("rule", "global", "script") and y_tun is not None:
+            return True
+        return False
+
+    try:
+        try:
+            st = os.fstat(fd)
+        except OSError as exc:
+            if _is_perm_errno(exc):
+                return (None, None, True, False, False)
+            return ("invalid", None, False, True, True)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+
+        file_size = int(st.st_size)
+        buf = bytearray()
+        total_bytes = 0
+        line_count = 0
+        early_done = False
+
+        while True:
+            while b"\n" in buf:
+                nl = buf.index(b"\n")
+                raw_line = bytes(buf[:nl])
+                del buf[: nl + 1]
+                line_count += 1
+                if _process_complete_line(raw_line):
+                    early_done = True
+                    break
+                if line_count >= _L2_YAML_MAX_LINES:
+                    if buf or total_bytes < file_size:
+                        y_truncated = True
+                    early_done = True
+                    break
+            if early_done:
+                break
+            if total_bytes >= _L2_YAML_MAX_BYTES:
+                if total_bytes < file_size:
+                    y_truncated = True
+                elif buf:
+                    if line_count >= _L2_YAML_MAX_LINES:
+                        y_truncated = True
+                    else:
+                        _process_complete_line(bytes(buf))
+                break
+
+            to_read = min(8192, _L2_YAML_MAX_BYTES - total_bytes)
+            try:
+                chunk = read_fn(fd, to_read)
+            except OSError as exc:
+                if _is_perm_errno(exc):
+                    return (None, None, True, False, False)
+                norm_mode = y_mode if y_mode in VALID_CLASH_MODES else "invalid"
+                return (norm_mode, y_tun, False, True, True)
+
+            if not chunk:
+                if total_bytes < file_size:
+                    y_truncated = True
+                elif buf:
+                    if line_count >= _L2_YAML_MAX_LINES:
+                        y_truncated = True
+                    else:
+                        _process_complete_line(bytes(buf))
+                break
+
+            total_bytes += len(chunk)
+            buf.extend(chunk)
+
+        return (y_mode, y_tun, False, y_truncated, False)
+    finally:
+        os.close(fd)
+
+
+def _get_yaml_candidate_scopes(mock_dir: str | None) -> tuple[list[list[Path]], set[str]]:
+    eperm_paths: set[str] = set()
+    if mock_dir:
+        mdir = Path(mock_dir)
+        ep_file = mdir / "yaml_eperm_paths"
+        if ep_file.is_file():
+            for raw_ln in ep_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                p = raw_ln.strip()
+                if p:
+                    cand = Path(p) if os.path.isabs(p) else (mdir / p)
+                    eperm_paths.add(str(cand))
+        yp_file = mdir / "yaml_paths"
+        scopes: list[list[Path]] = []
+        if yp_file.is_file():
+            for raw_ln in yp_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                p = raw_ln.strip()
+                if p:
+                    cand = Path(p) if os.path.isabs(p) else (mdir / p)
+                    scopes.append([cand])
+        return (scopes, eperm_paths)
+    app_sup = Path.home() / "Library" / "Application Support"
+    return (
+        [
+            [app_sup / "mihomo-party" / "work" / "config.yaml", app_sup / "mihomo-party" / "mihomo.yaml"],
+            [app_sup / "clash-party" / "work" / "config.yaml", app_sup / "clash-party" / "mihomo.yaml"],
+        ],
+        eperm_paths,
+    )
+
+
+def _scan_yaml_candidates(
+    scopes: Sequence[Sequence[Path]],
+    eperm_paths: set[str],
+    *,
+    read_fn: Callable[[int, int], bytes] = os.read,
+) -> tuple[str | None, Any, bool, bool]:
+    seen_modes: list[str] = []
+    seen_tuns: list[Any] = []
+    eperm_l2 = False
+    yaml_unverified_mode = False
+
+    for scope_paths in scopes:
+        for ypath in scope_paths:
+            res = _read_mihomo_yaml(ypath, read_fn=read_fn, eperm_paths=eperm_paths)
+            if res is None:
+                continue
+            y_mode, y_tun, y_perm, y_truncated, y_read_err = res
+            if y_perm:
+                eperm_l2 = True
+                continue
+            cand_tun: Any = False if y_tun is False else ("truncated" if y_truncated else y_tun)
+            seen_tuns.append(cand_tun)
+            if y_read_err or y_mode is None or y_mode == "invalid":
+                yaml_unverified_mode = True
+            if y_mode is not None:
+                seen_modes.append(y_mode)
+            if y_mode in VALID_CLASH_MODES:
+                break
+
+    if "direct" in seen_modes:
+        yaml_mode: str | None = "direct"
+    elif "invalid" in seen_modes:
+        yaml_mode = "invalid"
+    else:
+        yaml_mode = next((m for m in seen_modes if m in VALID_CLASH_MODES), None)
+
+    if False in seen_tuns:
+        yaml_tun: Any = False
+    elif "truncated" in seen_tuns:
+        yaml_tun = "truncated"
+    elif True in seen_tuns:
+        yaml_tun = True
+    else:
+        yaml_tun = None
+
+    return (yaml_mode, yaml_tun, eperm_l2, yaml_unverified_mode)
+
+
+def _probe_l3(mock_dir: str | None) -> tuple[bool, bool, bool]:
+    port_alive = False
+    process_alive = False
+    eperm_l3 = False
+
+    if mock_dir:
+        mdir = Path(mock_dir)
+        ep_ports = mdir / "ports.eperm"
+        if ep_ports.is_file() and ep_ports.read_text(encoding="utf-8", errors="replace").strip():
+            eperm_l3 = True
+        else:
+            po_file = mdir / "ports_open"
+            if po_file.is_file():
+                raw_ports = po_file.read_text(encoding="utf-8", errors="replace")
+                open_set: set[int] = set()
+                for tok in re.split(r"[\s,]+", raw_ports.strip()):
+                    if not tok:
+                        continue
+                    try:
+                        pnum = int(tok)
+                    except ValueError:
+                        continue
+                    if 1 <= pnum <= 65535:
+                        open_set.add(pnum)
+                if any(p in open_set for p in _MIXED_PORTS):
+                    port_alive = True
+    else:
+        for port in _MIXED_PORTS:
+            try:
+                with socket.create_connection(("127.0.0.1", port), timeout=_PORT_TIMEOUT_S):
+                    port_alive = True
+                    break
+            except OSError as exc:
+                if _is_perm_errno(exc):
+                    eperm_l3 = True
+
+    if not port_alive:
+        rc_pg, out_pg, err_pg, ep_pg = _run_sys_cmd("pgrep", ["-x", "mihomo"], mock_dir)
+        if ep_pg or rc_pg == 3 or _PGREP_EPERM_RE.search(err_pg):
+            eperm_l3 = True
+        elif rc_pg == 0 and bool(out_pg.strip()):
+            process_alive = True
+
+    return (port_alive, process_alive, eperm_l3)
+
+
+def _probe_clash_party(
+    env_map: Mapping[str, str],
+    *,
+    read_fn: Callable[[int, int], bytes] = os.read,
+    opener_factory: Callable[..., Any] | None = None,
+    extra_handlers: Sequence[Any] = (),
+) -> tuple[int, str, str]:
+    try:
+        api_url = _validate_api_url(env_map.get("CODEV_PROXY_API_URL"))
+    except ValueError as exc:
+        return (1, f"{exc}\n", "")
+
+    mock_dir = str(env_map.get("CODEV_PROXY_MOCK_DIR") or "").strip() or None
+    if mock_dir is not None and not os.path.isdir(mock_dir):
+        return (1, "PROXY_INACTIVE_CONFIRM_REQUIRED: mock dir missing\n", "")
+
+    if str(env_map.get("CODEV_ALLOW_DIRECT_ONCE") or "") == "1":
+        return (
+            0,
+            "",
+            "⚠️ [codev] CODEV_ALLOW_DIRECT_ONCE=1 已启用：已跳过 Clash Party 代理预检（实际出站路径未验证）\n",
+        )
+
+    tun_via_198_18, tun_via_default, sysproxy_active, _eperm_l1, _kernel_utun = _probe_l1(mock_dir)
+    api_mode, api_tun_enable, api_auth_required, eperm_l2_api, api_http200_unverified_mode = _fetch_clash_configs(
+        api_url,
+        opener_factory=opener_factory,
+        extra_handlers=extra_handlers,
+        mock_dir=mock_dir,
+    )
+
+    mode: str | None = None
+    tun_enable: Any = None
+    eperm_l2 = eperm_l2_api
+    l2_unverified_mode = False
+
+    if api_mode == "direct":
+        mode = "direct"
+        tun_enable = api_tun_enable
+    elif api_mode in VALID_CLASH_MODES and api_tun_enable is not None:
+        mode = api_mode
+        tun_enable = api_tun_enable
+    else:
+        scopes, eperm_paths = _get_yaml_candidate_scopes(mock_dir)
+        yaml_mode, yaml_tun, eperm_l2_yaml, yaml_unverified_mode = _scan_yaml_candidates(
+            scopes,
+            eperm_paths,
+            read_fn=read_fn,
+        )
+        eperm_l2 = bool(eperm_l2_api or eperm_l2_yaml)
+        if yaml_mode == "direct":
+            mode = "direct"
+        else:
+            yaml_eff_mode = None if yaml_mode == "invalid" else yaml_mode
+            mode = api_mode if api_mode is not None else yaml_eff_mode
+            l2_unverified_mode = bool(yaml_unverified_mode or (api_http200_unverified_mode and yaml_eff_mode is None))
+        if api_tun_enable is False or yaml_tun is False:
+            tun_enable = False
+        elif yaml_tun == "truncated":
+            tun_enable = "truncated"
+        elif api_tun_enable is True or yaml_tun is True:
+            tun_enable = True
+        else:
+            tun_enable = None
+
+    port_alive, process_alive, eperm_l3 = _probe_l3(mock_dir)
+
+    if mode == "direct":
+        clash_tun = False
+    elif tun_enable is False or tun_enable == "truncated":
+        clash_tun = False
+    elif tun_via_198_18:
+        clash_tun = True
+    elif tun_via_default and tun_enable is True:
+        clash_tun = True
+    else:
+        clash_tun = False
+
+    if mode == "direct":
+        return (1, "PROXY_DIRECT_MODE: Clash Party 当前处于 direct 模式，禁止直接外发外部评审\n", "")
+
+    steering_ok = bool(clash_tun or sysproxy_active)
+    mode_ok = (mode in VALID_CLASH_MODES) or (
+        mode is None and eperm_l2 and (not l2_unverified_mode) and tun_via_198_18
+    )
+    l3_ok = bool(port_alive or process_alive or (eperm_l3 and tun_via_198_18))
+
+    if steering_ok and mode_ok and l3_ok:
+        return (0, "", "")
+
+    mode_str = mode if mode in VALID_CLASH_MODES else "unknown"
+    if tun_enable is False:
+        te_str = "false"
+    elif tun_enable == "truncated":
+        te_str = "truncated"
+    elif tun_enable is True:
+        te_str = "true"
+    else:
+        te_str = "unknown"
+
+    summary = (
+        f"tun19818={int(tun_via_198_18)} "
+        f"tundflt={int(tun_via_default)} "
+        f"clash_tun={int(clash_tun)} "
+        f"sysproxy={int(sysproxy_active)} "
+        f"mode={mode_str} "
+        f"tun_enable={te_str} "
+        f"ports={int(port_alive)} "
+        f"proc={int(process_alive)} "
+        f"auth={int(api_auth_required)} "
+        f"eperm={int(_eperm_l1)}/{int(eperm_l2)}/{int(eperm_l3)}"
+    )
+    return (1, f"PROXY_INACTIVE_CONFIRM_REQUIRED: {summary}\n", "")
+
+
+def main() -> int:
+    rc, out_msg, err_msg = _probe_clash_party(os.environ)
+    if err_msg:
+        sys.stderr.write(err_msg)
+    if out_msg:
+        sys.stdout.write(out_msg)
+    return rc
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
+CODEV_PROXY_PY
+  )
+  py_rc=$?
+  if [ "$py_rc" -eq 0 ]; then
+    return 0
+  fi
+  if [ -n "$py_out" ]; then
+    printf '%s\n' "$py_out"
+  else
+    printf 'PROXY_INACTIVE_CONFIRM_REQUIRED: probe runtime error\n'
+  fi
+  return 1
+}
+
 # codev_bg_sandboxed <agent> <cmd...> — 非原生只读 agent
 # （reasonix / qoderclicn / opencode / codebuddy / pi / grok / kimi）：在【隔离沙盒】里跑，cwd 够不到真实仓库
 # → 从根本上免掉快照/污染问题。默认沙盒里带一份只读仓库副本（见 codev_repo_copy），
@@ -2367,6 +3311,12 @@ codev_bg_sandboxed() {
   # 评审正文，那份陈旧内容会被当成本轮结论逐字呈现（最坏情况：上一轮说 FAIL 的问题已修好，
   # 这轮却又拿旧文本判一次 FAIL）。所以清空必须在 timeout 缺失、mktemp 失败等所有出口之前。
   codev_prepare_call "$agent" || return 1
+  local proxy_why=""
+  if ! proxy_why=$(codev_proxy_check); then
+    printf '⛔ %s 未启动：%s（请停止并向用户确认是否启动 Clash Party 非 direct 模式，或由调用方显式传入 CODEV_ALLOW_DIRECT_ONCE=1 单次放行）\n' \
+      "$agent" "${proxy_why:-PROXY_INACTIVE_CONFIRM_REQUIRED}"
+    return 1
+  fi
   if [ -z "$CODEV_TO" ]; then     # 无 timeout：后台裸跑会永久挂起 → 跳过，不阻塞其它
     echo "⏭ $agent 跳过（无 timeout，后台无兜底）→ 改前台串行或先 brew install coreutils"
     return 0
@@ -2435,6 +3385,12 @@ codev_bg_native() {
   local agent="$1"; shift
   local out="$CODEV_DIR/codev-out-$agent.txt" err="$CODEV_DIR/codev-err-$agent.txt"
   codev_prepare_call "$agent" || return 1
+  local proxy_why=""
+  if ! proxy_why=$(codev_proxy_check); then
+    printf '⛔ %s 未启动：%s（请停止并向用户确认是否启动 Clash Party 非 direct 模式，或由调用方显式传入 CODEV_ALLOW_DIRECT_ONCE=1 单次放行）\n' \
+      "$agent" "${proxy_why:-PROXY_INACTIVE_CONFIRM_REQUIRED}"
+    return 1
+  fi
   # ▶ 必须排在跳过判断【之后】（与 codev_bg_sandboxed 一致）：SKILL 通用机制 D 让 Claude 按 ▶ 行
   # 建"运行中"状态板，先打 ▶ 再打 ⏭ 会让一个根本没启动的 agent 在板上挂成运行中。
   if [ -z "$CODEV_TO" ]; then
@@ -2517,8 +3473,13 @@ codev_auth_codex() {
 # codex 命中时顺带跑 codev_auth_codex 附上鉴权结论（AUTH_OK/AUTH_FAILED），
 # 便于 Claude 把未鉴权的 codex 提前剔出可选项，不浪费一轮后台任务。
 codev_probe() {
-  local c r cd=""
+  local c r cd="" proxy_why=""
   codev_sbox_gc          # 顺手回收上一轮被杀进程漏下的沙盒（含仓库副本，会堆磁盘）
+  if ! proxy_why=$(codev_proxy_check); then
+    printf '⛔ 外部评审代理预检未通过：%s → 请停止并向用户确认是否启动 Clash Party（非 direct 模式），或由调用方显式传入 CODEV_ALLOW_DIRECT_ONCE=1 单次放行\n' \
+      "${proxy_why:-PROXY_INACTIVE_CONFIRM_REQUIRED}"
+    return 1
+  fi
   for c in codex gemini reasonix qoderclicn opencode codebuddy pi grok kimi dsh; do
     if command -v "$c" >/dev/null 2>&1; then
       r=$(codev_ledger_recent "$c")
