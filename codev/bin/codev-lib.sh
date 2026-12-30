@@ -48,10 +48,10 @@ CODEV_SANDBOX_MODE="${CODEV_SANDBOX_MODE:-repo}"
 # test 语法失败 → 整个 && 链为假 → 闸门【静默失效】，把任意大的仓库整份拷走（实测 abc 与空串
 # 都直接放行）。故非法值一律退回默认并告警，不静默接受。
 case "${CODEV_MAX_COPY_KB:-}" in
-  '' ) CODEV_MAX_COPY_KB=102400 ;;
+  '' ) CODEV_MAX_COPY_KB=512000 ;;
   *[!0-9]* )
-    echo "⚠️ CODEV_MAX_COPY_KB='$CODEV_MAX_COPY_KB' 不是纯数字，已退回默认 102400 KB" >&2
-    CODEV_MAX_COPY_KB=102400 ;;
+    echo "⚠️ CODEV_MAX_COPY_KB='$CODEV_MAX_COPY_KB' 不是纯数字，已退回默认 512000 KB" >&2
+    CODEV_MAX_COPY_KB=512000 ;;
 esac
 # 上限 1 GB：闸门无上限就能让母本构建拖过 codev_sbox_gc 的 60 分钟启发式（构建阶段没有 timeout 管）；
 # GC 主要靠 owner pid 判活，这条只是双保险，顺带防误设成天文数字把磁盘拷满。
@@ -99,6 +99,29 @@ CODEV_OPINIONS="${CODEV_OPINIONS:-${XDG_STATE_HOME:-$HOME/.local/state}/codev/op
 # CODEV_TIMEOUT（默认 600s）只兜底真正卡死的进程——慢模型靠【后台执行】跑完，不受前台 300s 约束；核实型评审可调到 1200。
 # -k 15：先发 TERM、15 秒后补 KILL。不加的话 trap 了 SIGTERM 的 CLI（Node/Python 的优雅退出处理器）
 # 会活过 CODEV_TIMEOUT，超时就成了摆设（GC 已按 owner pid 判活，不会因此误删活沙盒，但进程会一直挂着）。
+# 仅在 agent 启动子 shell 内补齐非交互环境常缺的标准 PATH 目录（绝不在 source 时污染调用方 shell）。
+codev_augment_subshell_path() {
+  local extra="" d="" rest="${CODEV_EXTRA_PATHS:-}"
+  while [ -n "$rest" ]; do
+    d="${rest%%:*}"
+    if [ "$d" = "$rest" ]; then rest=""; else rest="${rest#*:}"; fi
+    [ -n "$d" ] && [ -d "$d" ] || continue
+    case ":${PATH:-}:${extra}:" in
+      *":$d:"*) ;;
+      *) extra="${extra:+$extra:}$d" ;;
+    esac
+  done
+  for d in "/opt/homebrew/bin" "/usr/local/bin" "/opt/homebrew/opt/coreutils/libexec/gnubin" "/usr/local/opt/coreutils/libexec/gnubin" "${HOME:-}/.local/bin" "${HOME:-}/.npm-global/bin" "${HOME:-}/.bun/bin"; do
+    [ -n "$d" ] && [ -d "$d" ] || continue
+    case ":${PATH:-}:${extra}:" in
+      *":$d:"*) ;;
+      *) extra="${extra:+$extra:}$d" ;;
+    esac
+  done
+  [ -n "$extra" ] && PATH="${PATH:+$PATH:}$extra"
+  export PATH
+}
+
 codev_run() {
   if [ -n "$CODEV_TO" ]; then "$CODEV_TO" -k 15 "$CODEV_TIMEOUT" "$@"; else "$@"; fi
 }
@@ -115,7 +138,7 @@ codev_run() {
 # （比如被评审的代码就是限流模块）不该被误判；stderr 只看 codev_err_lines 抽出的"错误行"（按 agent 区分格式，
 # codex 只认它自己的 `ERROR:` 行），不扫 codex 回显的提示词、源码和文件清单。
 codev_classify() {
-  local agent="$1" rc="$2" out="$3" err="$4" osz=0 short="" errlines="" c=""
+  local agent="$1" rc="$2" out="$3" err="$4" osz=0 short="" short_clean="" errlines="" c="" esc=""
   [ -s "$out" ] && osz=$(wc -c < "$out" | tr -d ' ')
   errlines=$(codev_err_lines "$err" "$agent")
   # 124 = timeout 发 TERM 后退出；137 = 子进程 trap 了 TERM、-k 补 KILL 后退出（timeout 自身也回 137）。
@@ -126,32 +149,38 @@ codev_classify() {
     echo timeout; return 0
   fi
   [ "$osz" -gt 0 ] && [ "$osz" -lt 600 ] && short=$(cat "$out" 2>/dev/null)
-  # ① 很短的 stdout 本身就是错误串（qoderclicn 额度、某些 CLI 把登录提示打到 stdout）→ 按其类别。
+  # ① 很短的 stdout 本身就是错误串（qoderclicn 额度、某些 CLI 把登录/网络/HTTP 错误打到 stdout）→ 按其类别。
   #    但【像评审结论的短回复】不走这条：consult/quick 模式下 "LGTM. No P1. The 401 handling is correct."
   #    也不到 600 字节，光靠额度/鉴权关键词会把有效评审判成 auth/quota 丢掉，还进账本记它一次失败。
-  #    结论标记（PASS/FAIL/LGTM/P1-P3/✔/结论/发现/Markdown 标题）是错误串里绝不会出现的东西。
-  if [ -n "$short" ] && ! printf '%s' "$short" | grep -qE '(^|[^A-Za-z])(PASS|FAIL|LGTM|P[123])([^A-Za-z]|$)|✔|结论|发现|^#'; then
-    # ①a 短 stdout 本身【就是一句错误】（按句式认，不按词认）：以 `API Error` / `[API Error` / `ERROR:` / `Error:` 开头，
-    #    或整段只是 "service/model/server is (currently) unavailable/overloaded"。这类才启用过载词（503/529/overloaded）——
-    #    "连接池 overloaded 时返回 503" 这种讨论过载的正常短回复不是错误句式，不受影响。
-    #    Agent 工具会把 subagent 的 `API Error: 529 {…}` 当最终回复交回来，qoderclicn 把错误打到 stdout，都走这条。
-    if printf '%s' "$short" | tr '\n' ' ' | grep -qiE '^[[:space:]]*(the )?(service|model|server|api|upstream)( is| has been)? (currently |temporarily )?(unavailable|overloaded)[.!]?[[:space:]]*$'; then
+  #    结论标记（PASS/FAIL/LGTM/P0-P3/✔/结论/发现/Markdown 标题）是错误串里绝不会出现的东西。
+  if [ -n "$short" ] && ! printf '%s' "$short" | grep -qE '(^|[^A-Za-z])(PASS|FAIL|LGTM|P[0123])([^A-Za-z]|$)|✔|结论|发现|^#'; then
+    esc=$(printf '\033')
+    short_clean=$(printf '%s' "$short" | LC_ALL=C sed -E "s#${esc}\[[0-9:;<=>?]*[ -/]*[@-~]##g")
+    # ①a 短 stdout 本身【就是一句错误】（按句式认，不按词认）：以 `API Error` / `ERROR:` / `Error:` / `402:` /
+    #    `status 402:` / 网络连接错误开头，或整段只是 "service/model/server is (currently) unavailable/overloaded"。
+    #    这类才启用过载词（503/529/overloaded）——"连接池 overloaded 时返回 503" 这种讨论过载的正常短回复不是错误句式，不受影响。
+    if printf '%s' "$short_clean" | tr '\n' ' ' | grep -qiE '^[[:space:]]*(the )?(service|model|server|api|upstream)( is| has been)? (currently |temporarily )?(unavailable|overloaded)[.!]?[[:space:]]*$'; then
       echo quota; return 0
     fi
-    if printf '%s' "$short" | sed -n '/[^[:space:]]/{p;q;}' | grep -qE '^[[:space:]]*(\[?API Error|ERROR:|Error:)'; then
-      c=$(codev_match_class "$short" err); [ -n "$c" ] && { echo "$c"; return 0; }
+    if printf '%s\n' "$short_clean" | grep -qE '^[[:space:]]*(\[?API Error|ERROR:|Error:|error:|FATAL:|fatal:|panic:|Traceback |Exception:|\{"error":|402:([^0-9]|$)|[45][0-9]{2}( [^[:space:]]|$)|status:? [45][0-9]{2}([^0-9]|$)|(getaddrinfo (ENOTFOUND|EAI_AGAIN)|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENETUNREACH|socket hang up|fetch failed|request failed|network error|connection (refused|reset|closed|timed out)|unexpected EOF|TLS handshake timeout|inference\.[^[:space:]]*failed))'; then
+      c=$(codev_match_class "$short_clean" err); [ -n "$c" ] && { echo "$c"; return 0; }
       echo error; return 0
     fi
-    c=$(codev_match_class "$short"); [ -n "$c" ] && { echo "$c"; return 0; }
+    c=$(codev_match_class "$short_clean"); [ -n "$c" ] && { echo "$c"; return 0; }
+    # 短 stdout 无结论标记且 stderr 含错误行（即使进程 exit=0，如截断开场白后 stderr 报错）→ 按 stderr 错误行归类
+    if [ -n "$errlines" ]; then
+      c=$(codev_match_class "$errlines" err); [ -n "$c" ] && { echo "$c"; return 0; }
+      echo error; return 0
+    fi
   fi
   # ①' 长 stdout（≥600 字节）不能一律放行：额度/登录页也可能是一整页 HTML/说明文（三轮评审都提了这条）。
   #    但也不能用 ① 的宽模式：consult 式的长散文回答里讨论 "429 / rate limit" 很正常、又没有 P 级/标题标记，
   #    会被误杀成 quota（第 4 轮自查实测 860 字节散文 → quota）。所以三条同时成立才判：
   #    【全文】无评审结论标记、【开头 600 字节】命中【强】错误短语（不设总长上限：5KB 的 HTML 额度页也见过）——
   #    只认"用量/额度已耗尽、请登录、密钥无效"这类整句，不认 rate limit / 429 / 401 / authentication 这类可能出现在正文里的词。
-  if [ "$osz" -ge 600 ] && ! grep -qE '(^|[^A-Za-z])(PASS|FAIL|LGTM|P[123])([^A-Za-z]|$)|✔|结论|发现|^#' "$out" 2>/dev/null; then
+  if [ "$osz" -ge 600 ] && ! grep -qE '(^|[^A-Za-z])(PASS|FAIL|LGTM|P[0123])([^A-Za-z]|$)|✔|结论|发现|^#' "$out" 2>/dev/null; then
     # 只认整句：评审限流模块的散文里也会出现 "usage limit" / "quota limit" 这种词，要的是 "you've reached your usage limit" 这种句子。
-    if head -c 600 "$out" 2>/dev/null | grep -qiE "(you('ve| have)|has been|have been) (reached|exceeded|hit) (your |the )?(daily |monthly )?(usage|credit|quota|rate|request) limit|credit usage limit|quota (has been )?exceeded|额度(已)?(用尽|耗尽|不足)|insufficient (balance|credit|funds)|resource.?exhausted|upgrade your (subscription|plan)"; then echo quota; return 0; fi
+    if head -c 600 "$out" 2>/dev/null | grep -qiE "(you('ve|’ve| have)|has been|have been) (reached|exceeded|hit) (your |the )?([A-Za-z0-9 _-]{0,30} )?(usage|credit|quota|rate|request) limit|credit usage limit|quota (has been )?exceeded|额度(已)?(用尽|耗尽|不足)|insufficient (balance|credit|funds)|resource.?exhausted|upgrade your (subscription|plan)"; then echo quota; return 0; fi
     if head -c 600 "$out" 2>/dev/null | grep -qiE 'not logged in|please (log ?in|login)|invalid api key|login (required|expired)|登录已过期|认证失败|请先登录'; then echo auth; return 0; fi
   fi
   # ② stdout 为空：stderr 错误行决定类别；没有错误行且 rc=0 → empty。
@@ -163,7 +192,7 @@ codev_classify() {
   # ③ stdout 有内容但进程非零退出：kimi / grok 等会在工具调用前先向 stdout 吐一句开场白（如 "• 我先读 spec 全文…"），
   #    中途撞 429/403 用量上限或鉴权失败向 stderr 报错并以 rc≠0 退出。只要 stdout 尚未产出评审结论标记，优先按 stderr 错误行归类。
   if [ "$rc" != "0" ]; then
-    if ! grep -qE '(^|[^A-Za-z])(PASS|FAIL|LGTM|P[123])([^A-Za-z]|$)|✔|结论|发现|^#' "$out" 2>/dev/null; then
+    if ! grep -qE '(^|[^A-Za-z])(PASS|FAIL|LGTM|P[0123])([^A-Za-z]|$)|✔|结论|发现|^#' "$out" 2>/dev/null; then
       c=$(codev_match_class "$errlines" err); [ -n "$c" ] && { echo "$c"; return 0; }
     fi
     echo error; return 0
@@ -183,10 +212,10 @@ codev_match_class() {
   local t="$1" over=''
   [ -n "$t" ] || return 0
   [ "${2:-}" = err ] && over='|overloaded|currently unavailable|experiencing high (demand|traffic|load)|(^|[^0-9])(503|529)([^0-9]|$)'
-  if printf '%s' "$t" | grep -qiE "usage limit|rate limit|credit usage|quota|额度|频率限制|too many requests|insufficient (balance|credit|funds)|resource.?exhausted|(^|[^0-9])(429|402)([^0-9]|\$)$over"; then
+  if printf '%s' "$t" | grep -qiE "usage limit|rate limit|free tier (rate )?limit|credit usage|quota|额度|频率限制|too many requests|insufficient[_ ](balance|credit|funds)|resource.?exhausted|(you('ve|’ve| have)|has been|have been) (reached|exceeded|hit) (your |the )?([A-Za-z0-9 _-]{0,30} )?(usage|credit|quota|rate|request)? ?limit|(please )?retry in [0-9]+(\.[0-9]+)? ?(ms|s|m|h|sec|min)|try again in [0-9]+|(^|[^0-9])(429|402)([^0-9]|\$)$over"; then
     echo quota; return 0
   fi
-  if printf '%s' "$t" | grep -qiE 'unauthorized|not logged in|please (log ?in|login)|invalid api key|authentication|missing_credential|no api key|鉴权|认证失败|登录已过期|(^|[^0-9])401([^0-9]|$)'; then
+  if printf '%s' "$t" | grep -qiE 'unauthorized|not logged in|please (log ?in|login)|invalid api key|authentication|missing_credential|no api key|oauth refresh failed|token (has )?expired|re-authenticate|refresh token.*(invalid|expired|revoked)|provider\.auth_error|upgrade your plan|does not have access to|鉴权|认证失败|登录已过期|(^|[^0-9])401([^0-9]|$)'; then
     echo auth; return 0
   fi
   if printf '%s' "$t" | grep -qiE 'max turns'; then echo turns; return 0; fi
@@ -208,14 +237,15 @@ codev_match_class() {
 #   · `context canceled` 只认出现在行尾（reasonix 实际是 `错误： context canceled`），`Max turns (N) exceeded` 要带括号数字
 #     ——源码里的字符串字面量 `"context canceled";` / `"Max turns"` 不算。
 codev_err_lines() {
-  local err="$1" agent="${2:-}" pat
+  local err="$1" agent="${2:-}" pat esc
   [ -s "$err" ] || return 0
+  esc=$(printf '\033')
   if [ "$agent" = codex ]; then
     pat='^ERROR:[[:space:]]|^[[:space:]]*\[?API Error:?[[:space:]]'
-    grep -aE "$pat" "$err" 2>/dev/null | tail -n 6
+    LC_ALL=C sed -E "s#${esc}\[[0-9:;<=>?]*[ -/]*[@-~]##g" "$err" 2>/dev/null | grep -aE "$pat" | tail -n 6
   else
-    pat='^[[:space:]]*(ERROR|Error|error|Err|错误|FATAL|fatal|panic)[:：[:space:]]|^[[:space:]]*\[?API Error:?[[:space:]]|^[[:space:]]*Attempt [0-9]+ failed:[[:space:]]|^[[:space:]]*\{"error":|^[[:space:]]*[45][0-9]{2}( [^[:space:]]|$)|^[[:space:]]*status: [45][0-9]{2}([^0-9]|$)|^[[:space:]]*dsh:[[:space:]]|context canceled[[:space:]]*$|[Mm]ax turns \([0-9]+\) exceeded'
-    grep -aE "$pat" "$err" 2>/dev/null | grep -avE '^[[:space:]]*dsh:[[:space:]]*reasoning:' | tail -n 6
+    pat='^[[:space:]]*(ERROR|Error|error|Err|错误|FATAL|fatal|panic)[:：[:space:]]|^[[:space:]]*\[?API Error:?[[:space:]]|^[[:space:]]*Attempt [0-9]+ failed:[[:space:]]|^[[:space:]]*\{"error":|^[[:space:]]*402:([^0-9]|$)|^[[:space:]]*[45][0-9]{2}( [^[:space:]]|$)|^[[:space:]]*status:? [45][0-9]{2}([^0-9]|$)|^[[:space:]]*dsh:[[:space:]]|[Yy]ou('\''ve|’ve| have) (reached|exceeded|hit) (your |the )?[^.!?\n]{0,60}limit|[Pp]lease retry in [0-9]|OAuth refresh failed|provider\.auth_error|Upgrade your plan|does not have access to|context canceled[[:space:]]*$|[Mm]ax turns \([0-9]+\) exceeded'
+    LC_ALL=C sed -E "s#${esc}\[[0-9:;<=>?]*[ -/]*[@-~]##g" "$err" 2>/dev/null | grep -aE "$pat" | grep -avE '^[[:space:]]*dsh:[[:space:]]*reasoning:' | tail -n 6
   fi
 }
 
@@ -269,6 +299,29 @@ if isinstance(last, dict) and last.get("type") == "result":
     u = last.get("usage") or {}
     if not isinstance(u, dict):
         raise SystemExit(failure_status or 12)  # 保留原文，但不能丢失已识别的失败状态
+    model_name = last.get("model") if isinstance(last.get("model"), str) else ""
+    model_name = model_name.strip()
+    if not model_name and isinstance(last.get("modelUsage"), dict):
+        mu_keys = [k.strip() for k in last["modelUsage"].keys() if isinstance(k, str) and k.strip()]
+        if mu_keys:
+            model_name = sorted(mu_keys)[0]
+    if not model_name and isinstance(d, list):
+        for item in d:
+            if isinstance(item, dict):
+                mc = item.get("model")
+                if not mc and isinstance(item.get("message"), dict):
+                    mc = item["message"].get("model")
+                if isinstance(mc, str) and mc.strip():
+                    model_name = mc.strip()
+    c_read = u.get("cache_read_input_tokens")
+    c_create = u.get("cache_creation_input_tokens")
+    c_direct = u.get("cached_tokens")
+    cached_val = None
+    br_parts = [v for v in (c_read, c_create) if type(v) is int and v >= 0]
+    if br_parts:
+        cached_val = sum(br_parts)
+    elif type(c_direct) is int and c_direct >= 0:
+        cached_val = c_direct
     # 缺失计量写 null，codev_metric 不会把它当作完整总计。
     metrics = {
         "prompt_tokens": u.get("input_tokens"),
@@ -276,6 +329,10 @@ if isinstance(last, dict) and last.get("type") == "result":
         "cost": last.get("total_cost_usd"),
         "currency": "USD",
     }
+    if cached_val is not None:
+        metrics["cached_tokens"] = cached_val
+    if model_name:
+        metrics["model"] = model_name
 else:
     # 尝试解析 dsh --json 产出的 NDJSON 事件流
     try:
@@ -302,6 +359,8 @@ else:
 
     in_sum = 0
     out_sum = 0
+    cached_sum = 0
+    have_cached = False
     have_usage = False
     usage_valid = True
     bad_usage = False
@@ -309,8 +368,14 @@ else:
     err_msgs = []
     turn_ends = []
     finals = []
+    dsh_model = ""
     for e in events:
         et = e.get("type")
+        m_ev = e.get("model")
+        if not m_ev and isinstance(e.get("config"), dict):
+            m_ev = e["config"].get("model")
+        if isinstance(m_ev, str) and m_ev.strip():
+            dsh_model = m_ev.strip()
         if et == "error":
             has_err_event = True
             if isinstance(e.get("message"), str) and e["message"].strip():
@@ -330,6 +395,12 @@ else:
                         have_usage = True
                     else:
                         usage_valid = False
+                    ct = u.get("cachedTokens") if "cachedTokens" in u else (
+                        u.get("cached_tokens") if "cached_tokens" in u else u.get("cacheReadInputTokens")
+                    )
+                    if type(ct) is int and ct >= 0:
+                        cached_sum += ct
+                        have_cached = True
             elif ph == "turn_end":
                 turn_ends.append(e)
         elif et == "final":
@@ -371,8 +442,12 @@ else:
             "cost": None,
             "currency": "?",
         }
+        if have_cached:
+            metrics["cached_tokens"] = cached_sum
+        if dsh_model:
+            metrics["model"] = dsh_model
     else:
-        metrics = {}
+        metrics = {"model": dsh_model} if dsh_model else {}
 
 def save_json(dest, data):
     fd, pending = tempfile.mkstemp(prefix=".codev-result-", dir=os.path.dirname(dest))
@@ -387,7 +462,7 @@ def save_json(dest, data):
 tmp = out + ".unwrap"
 try:
     # 不可先解包再保存计量：一旦保存失败，原始 usage 就会丢失，重复 report 也无从恢复。
-    if any(metrics.get(k) is not None for k in ("prompt_tokens", "completion_tokens", "cost")):
+    if any(metrics.get(k) is not None for k in ("prompt_tokens", "completion_tokens", "cost", "model", "cached_tokens")):
         save_json(mfile, metrics)
     # 状态仍先于正文提交，重复 report 不会丢掉原始失败标记。
     state = {"version": 1, "sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(), "status": failure_status}
@@ -407,7 +482,7 @@ CODEV_UNWRAP_PY
   case "$unwrap_rc" in 3) return 0;; 10|11) return "$unwrap_rc";; *) return 12;; esac
 }
 
-# codev_metric <agent> <tokens|cost> — 只解析完整 JSON 的顶层计量；缺项、坏类型或无 Python 时不猜总量。
+# codev_metric <agent> <tokens|cost|model|cached_tokens> — 只解析完整 JSON 的顶层计量；缺项、坏类型或无 Python 时不猜总量。
 codev_metric() {
   [ -s "$CODEV_DIR/codev-metrics-$1.json" ] || return 0
   command -v python3 >/dev/null 2>&1 || return 0
@@ -423,17 +498,87 @@ try:
         a, b = data.get("prompt_tokens"), data.get("completion_tokens")
         if type(a) is int and type(b) is int and a >= 0 and b >= 0:
             print(a + b, end="")
+    elif sys.argv[2] == "cached_tokens":
+        ct = data.get("cached_tokens")
+        if type(ct) is int and ct >= 0:
+            print(ct, end="")
+    elif sys.argv[2] == "model":
+        m = data.get("model")
+        if isinstance(m, str) and m.strip():
+            print(m.strip(), end="")
     elif sys.argv[2] == "cost":
         c, currency = data.get("cost"), data.get("currency") or "?"
         if type(c) in (int, Decimal) and Decimal(c).is_finite() and c >= 0 and isinstance(currency, str) and re.fullmatch(r"[A-Za-z]{3}|\?", currency):
-            print(f"{c:.3f} {currency}", end="")
+            formatted = f"{c:.3f}"
+            if not (currency == "?" and formatted == "0.000"):
+                print(f"{formatted} {currency}", end="")
 except (OSError, ValueError, TypeError, ArithmeticError):
     pass
 CODEV_METRIC_PY
 }
 
+# 从 Antigravity transcript.jsonl 按 step_index 去重抽取 token 或 model。
+codev_agy_transcript_metric() {
+  local cid="$1" field="${2:-tokens}" root="${CODEV_AGY_BRAIN_DIR:-${HOME:-}/.gemini/antigravity-cli/brain}" tfile=""
+  case "$cid" in ''|*/*|*..*) return 0;; esac
+  case "$cid" in *[!A-Za-z0-9._-]*) return 0;; esac
+  tfile="$root/$cid/.system_generated/logs/transcript.jsonl"
+  [ -s "$tfile" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  python3 - "$tfile" "$field" <<'CODEV_AGY_TX_PY' 2>/dev/null || true
+import json, sys
+steps = {}
+order = []
+anon = 0
+last_model = ""
+try:
+    with open(sys.argv[1], encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                continue
+            if not isinstance(ev, dict) or ev.get("type") != "PLANNER_RESPONSE":
+                continue
+            raw_step = ev.get("step_index")
+            if raw_step is not None and not isinstance(raw_step, bool):
+                try:
+                    sk = f"s:{int(raw_step)}"
+                except (TypeError, ValueError):
+                    anon += 1
+                    sk = f"anon:{anon}"
+            else:
+                anon += 1
+                sk = f"anon:{anon}"
+            try:
+                inp = max(0, int(ev.get("input_tokens") or 0))
+                cr = max(0, int(ev.get("cache_read_tokens") or 0))
+                cc = max(0, int(ev.get("cache_creation_tokens") or ev.get("cache_creation_input_tokens") or 0))
+                out = max(0, int(ev.get("output_tokens") or 0))
+            except (TypeError, ValueError):
+                continue
+            if sk not in steps:
+                order.append(sk)
+            steps[sk] = inp + cr + cc + out
+            m = ev.get("model")
+            if isinstance(m, str) and m.strip():
+                last_model = m.strip()
+    if sys.argv[2] == "tokens":
+        tot = sum(steps[k] for k in order)
+        if tot > 0:
+            print(tot, end="")
+    elif sys.argv[2] == "model" and last_model:
+        print(last_model, end="")
+except OSError:
+    pass
+CODEV_AGY_TX_PY
+}
+
 codev_tokens() {
-  local agent="$1" err="$CODEV_DIR/codev-err-$1.txt" n="" v=""
+  local agent="$1" err="$CODEV_DIR/codev-err-$1.txt" n="" v="" cid=""
   # 编排器直接告知的用量：子 agent（G1 check / G2 self）没有 CLI、拿不到 metrics 文件，
   # 用量只有编排器手里有。与 codev_model_of 的 CODEV_MODEL_<agent> 同一范式。
   # agent 名先过白名单再 eval（同 codev_model_of），防注入；值必须全是数字才采信。
@@ -444,23 +589,35 @@ codev_tokens() {
       n=$(grep -aiA1 'tokens used' "$err" 2>/dev/null | tail -n 1 | tr -cd '0-9') ;;
     *) n=$(codev_metric "$agent" tokens) ;;
   esac
+  if [ -z "$n" ]; then
+    case "$agent" in *[!A-Za-z0-9_]*|'') ;; *) eval "cid=\${CODEV_AGY_CONV_$agent:-}";; esac
+    [ -n "$cid" ] && n=$(codev_agy_transcript_metric "$cid" tokens)
+  fi
   [ -n "$n" ] && printf 'tokens %s' "$n"
   return 0
 }
 
-# codev_model_of <agent> — 该次调用的模型名：优先环境变量 CODEV_MODEL_<agent>（Claude 在调用命令里
-# `export CODEV_MODEL_reasonix=deepseek-v4` 设，值来自 -m/--model 或该 CLI 的默认）；codex 从 stderr banner
-# 的 "model: xxx" 行取；都没有输出 unknown。账本与 commit trailer 都靠它记模型。
+# codev_model_of <agent> — 该次调用的模型名：优先环境变量 CODEV_MODEL_<agent>；其次会话内落盘的
+# $CODEV_DIR/<agent>-model（跨 subshell 不失真）；其次 codex stderr banner 的 "model: xxx" 行、
+# metrics JSON 或 CODEV_AGY_CONV_<agent>；都没有输出 unknown。
 codev_model_of() {
-  local agent="$1" v=""
-  case "$agent" in *[!A-Za-z0-9_]*|'') echo unknown; return 0;; esac
-  eval "v=\${CODEV_MODEL_$agent:-}"
+  local agent="$1" v="" cid=""
+  case "$agent" in *[!A-Za-z0-9_-]*|'') echo unknown; return 0;; esac
+  case "$agent" in *[!A-Za-z0-9_]*|'') ;; *) eval "v=\${CODEV_MODEL_$agent:-}";; esac
+  if [ -z "$v" ] && [ -s "$CODEV_DIR/$agent-model" ]; then
+    v=$(head -n 1 "$CODEV_DIR/$agent-model" 2>/dev/null | tr -d '\r\n' | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')
+  fi
   # 裸 "default" 归一成 "<agent>-default"：9/11-9/25 账本里 codebuddy 同一默认模型写成了 codebuddy-default / default /
   # unknown 三种，codev_stats 按 agent+模型分桶，同一家被拆成三行、样本各自不够 20 条。
   case "$v" in default|DEFAULT) v="$agent-default";; esac
   [ -n "$v" ] && { printf '%s' "$v"; return 0; }
   if [ "$agent" = codex ] && [ -s "$CODEV_DIR/codev-err-codex.txt" ]; then
     v=$(grep -am1 '^model: ' "$CODEV_DIR/codev-err-codex.txt" 2>/dev/null | sed 's/^model: //' | tr -d '\r')
+  fi
+  [ -z "$v" ] && v=$(codev_metric "$agent" model)
+  if [ -z "$v" ]; then
+    case "$agent" in *[!A-Za-z0-9_]*|'') ;; *) eval "cid=\${CODEV_AGY_CONV_$agent:-}";; esac
+    [ -n "$cid" ] && v=$(codev_agy_transcript_metric "$cid" model)
   fi
   printf '%s' "${v:-unknown}"
 }
@@ -478,7 +635,7 @@ codev_cost() {
 codev_reset_note() {
   local t="$1" r=""
   r=$(printf '%s' "$t" | sed -nE 's/.*将在 ?(.+) ?重置.*/\1/p' | head -n 1 | sed 's/[ ，,.。]*$//')
-  [ -z "$r" ] && r=$(printf '%s' "$t" | sed -nE 's/.*(try again|resets?|available) (at|after|in) ([^.。,，]+).*/\3/p' | head -n 1)
+  [ -z "$r" ] && r=$(printf '%s' "$t" | sed -nE 's/.*(try again|retry|resets?|available) (at|after|in) ([^,，。!\n]+).*/\3/ip' | head -n 1 | sed -E 's/\.[[:space:]].*$//; s/[[:space:].。,，!]*$//')
   [ -z "$r" ] && r=$(printf '%s' "$t" | sed -nE 's/.*resets? ([0-9][^·.。,，]*).*/\1/p' | head -n 1 | sed -E 's/[[:space:]]*\((error type|request id|HTTP ).*//; s/[[:space:]]*$//')
   [ -z "$r" ] && r=$(printf '%s' "$t" | sed -nE 's/.*reset when the (current [^·.。,，]+).*/\1/ip' | head -n 1 | sed 's/[[:space:]]*$//')
   [ -n "$r" ] && printf '重置 %s' "$r"
@@ -579,6 +736,180 @@ codev_ledger_recent() {
     "$(printf '%s\n' "$rows" | tail -n 1 | cut -f1 | cut -c6-)"
 }
 
+# codev_ledger_cooldown <agent> — 若该 agent 账本最后一条记录是 quota 且带未过期的重置目标，输出 `[冷却至 <target>]`。
+codev_ledger_cooldown() {
+  local agent="$1" snapshot rc out=""
+  [ -s "$CODEV_LEDGER" ] || return 0
+  command -v python3 >/dev/null 2>&1 || return 0
+  snapshot=$(codev_tsv_snapshot "$CODEV_LEDGER") || return 0
+  if out=$(python3 - "$snapshot" "$agent" <<'CODEV_COOLDOWN_PY' 2>/dev/null
+import calendar, datetime as dt, re, sys
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:
+    ZoneInfo = None
+
+sfile, agent = sys.argv[1], sys.argv[2]
+last_row = None
+try:
+    with open(sfile, encoding="utf-8", errors="replace") as f:
+        for ln in f:
+            cols = ln.rstrip("\r\n").split("\t")
+            if len(cols) >= 12 and cols[2] == agent:
+                last_row = cols
+            elif len(cols) == 7 and cols[1] == agent:
+                last_row = [cols[0], "-", cols[1], "-", cols[2], cols[3], cols[4], cols[5], cols[6], "-", "-", "-"]
+except OSError:
+    sys.exit(0)
+
+if not last_row or last_row[4] != "quota":
+    sys.exit(0)
+
+note = last_row[11]
+m_reset = re.search(r"重置\s+([^;]+)", note)
+if not m_reset:
+    sys.exit(0)
+
+spec = m_reset.group(1).strip()
+try:
+    row_naive = dt.datetime.strptime(last_row[0][:16], "%Y-%m-%dT%H:%M")
+except ValueError:
+    sys.exit(0)
+
+now_aware = dt.datetime.now().astimezone()
+local_tz = now_aware.tzinfo
+now_naive = now_aware.replace(tzinfo=None)
+
+def extract_tz(s):
+    tz_m = re.search(r"\(([A-Za-z_/+0-9:-]+)\)\s*$", s) or re.search(r"\b(UTC|GMT|[A-Za-z]+/[A-Za-z_]+)\s*$", s)
+    if not tz_m:
+        return s.strip(), None
+    tz_name = tz_m.group(1)
+    cleaned = s[:tz_m.start()].strip().rstrip(",")
+    if tz_name in ("UTC", "GMT"):
+        return cleaned, dt.timezone.utc
+    if ZoneInfo is not None:
+        try:
+            return cleaned, ZoneInfo(tz_name)
+        except Exception:
+            pass
+    return cleaned, None
+
+spec_clean, spec_tz = extract_tz(spec)
+target = None
+
+# 1. 相对时长: e.g. 23s / 15m / 2h / 4h12m / 1h 30m 5s / 2d 3h / 2小时 / 30分钟
+rel_parts = re.findall(r"(\d+(?:\.\d+)?)\s*(ms|s|sec|secs|second|seconds|m|min|mins|minute|minutes|h|hr|hrs|hour|hours|d|day|days|秒|分钟|分|小时|天)\b", spec_clean, re.I)
+# 中文单位可能不带词边界，另用正则兜底
+if not rel_parts:
+    rel_parts = re.findall(r"(\d+(?:\.\d+)?)\s*(秒|分钟|小时|天)", spec_clean)
+
+joined_len = sum(len(x[0]) + len(x[1]) for x in rel_parts)
+if rel_parts and re.sub(r"[\s,，+]+", "", spec_clean) and len(re.sub(r"[\s,，+]+", "", spec_clean)) <= joined_len + 2:
+    secs = 0.0
+    for val_s, unit in rel_parts:
+        val = float(val_s)
+        u = unit.lower()
+        if u == "ms":
+            secs += val / 1000.0
+        elif u in ("s", "sec", "secs", "second", "seconds", "秒"):
+            secs += val
+        elif u in ("m", "min", "mins", "minute", "minutes", "分钟", "分"):
+            secs += val * 60.0
+        elif u in ("h", "hr", "hrs", "hour", "hours", "小时"):
+            secs += val * 3600.0
+        elif u in ("d", "day", "days", "天"):
+            secs += val * 86400.0
+    if secs > 0:
+        row_aw = row_naive.replace(tzinfo=local_tz)
+        target = (row_aw + dt.timedelta(seconds=int(round(secs + 0.499)))).astimezone(local_tz).replace(tzinfo=None)
+
+# 2. 完整日期或月日 + 可选时刻
+MONTHS = {"jan":1,"feb":2,"mar":3,"apr":4,"may":5,"jun":6,"jul":7,"aug":8,"sep":9,"sept":9,"oct":10,"nov":11,"dec":12}
+
+def parse_clock(s):
+    mc = re.fullmatch(r"(\d{1,2})(?::(\d{2})(?::(\d{2}))?)?\s*(am|pm)?", s.strip(), re.I)
+    if not mc:
+        return None
+    hh, mm, ss, ampm = int(mc.group(1)), int(mc.group(2) or 0), int(mc.group(3) or 0), mc.group(4)
+    if ampm:
+        al = ampm.lower()
+        if hh == 12:
+            hh = 0 if al == "am" else 12
+        elif al == "pm":
+            hh += 12
+    elif mc.group(2) is None:
+        return None
+    if 0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59:
+        return hh, mm, ss
+    return None
+
+if target is None:
+    # YYYY-MM-DD[ T]HH:MM(:SS)?
+    m_ymd = re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})(?:[T\s]+(.+))?", spec_clean)
+    if m_ymd:
+        y, mo, d = int(m_ymd.group(1)), int(m_ymd.group(2)), int(m_ymd.group(3))
+        tpart = m_ymd.group(4)
+        hh, mm, ss = (parse_clock(tpart) or (0, 0, 0)) if tpart else (0, 0, 0)
+        if not tpart or parse_clock(tpart) is not None:
+            try:
+                cand = dt.datetime(y, mo, d, hh, mm, ss)
+                tz = spec_tz or local_tz
+                target = cand.replace(tzinfo=tz).astimezone(local_tz).replace(tzinfo=None)
+            except ValueError:
+                pass
+
+if target is None:
+    # Month DD[, YYYY][, HH:MM(:SS)? [AM/PM]] or MM-DD HH:MM
+    m_mon = re.fullmatch(r"([A-Za-z]+)\s+(\d{1,2})(?:,?\s+(\d{4}))?(?:[,\s]+(?:at\s+)?(.+))?", spec_clean)
+    if m_mon and m_mon.group(1).lower() in MONTHS:
+        mo = MONTHS[m_mon.group(1).lower()]
+        d = int(m_mon.group(2))
+        y = int(m_mon.group(3)) if m_mon.group(3) else row_naive.year
+        tpart = m_mon.group(4)
+        clk = parse_clock(tpart) if tpart else (0, 0, 0)
+        if clk is not None:
+            hh, mm, ss = clk
+            try:
+                cand = dt.datetime(y, mo, d, hh, mm, ss)
+                tz = spec_tz or local_tz
+                row_cmp = row_naive.replace(tzinfo=local_tz).astimezone(tz).replace(tzinfo=None)
+                if not m_mon.group(3) and cand <= row_cmp:
+                    cand = dt.datetime(y + 1, mo, d, hh, mm, ss)
+                target = cand.replace(tzinfo=tz).astimezone(local_tz).replace(tzinfo=None)
+            except ValueError:
+                pass
+
+if target is None:
+    # 纯时刻: HH:MM(:SS)?( AM/PM)?
+    clk = parse_clock(spec_clean)
+    if clk is not None:
+        hh, mm, ss = clk
+        tz = spec_tz or local_tz
+        row_in_tz = row_naive.replace(tzinfo=local_tz).astimezone(tz).replace(tzinfo=None)
+        cand = row_in_tz.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+        if cand <= row_in_tz:
+            cand = cand + dt.timedelta(days=1)
+        target = cand.replace(tzinfo=tz).astimezone(local_tz).replace(tzinfo=None)
+
+if target is None or target <= now_naive:
+    sys.exit(0)
+
+if target.date() == now_naive.date():
+    fmt = target.strftime("%H:%M:%S") if target.second else target.strftime("%H:%M")
+elif target.year == now_naive.year:
+    fmt = target.strftime("%m-%d %H:%M")
+else:
+    fmt = target.strftime("%Y-%m-%d %H:%M")
+
+print(f"[冷却至 {fmt}]", end="")
+CODEV_COOLDOWN_PY
+  ); then rc=0; else rc=$?; fi
+  rm -f "$snapshot"
+  [ "$rc" = 0 ] && [ -n "$out" ] && printf '%s' "$out"
+  return 0
+}
+
 # codev_session_summary — 本会话（CODEV_DIR）所有调用的 用时/tokens/成本 一览，fan-out 全部结束后打印一次。
 codev_session_summary() {
   local sess snapshot rc
@@ -593,11 +924,13 @@ codev_session_summary() {
 
 # codev_finding_add <repo> <doc> <round> <agent> <model> <id> <severity> <column> <verdict> <verified> <unique> <desc>
 # 发现台账追加一行（13 列：时间 + 12 个入参；入参里的制表符/换行会被替换成空格）。
-#   severity: P1/P2/P3   column: A/B（agent 自报的已查证/待核实）   verdict: 采纳/驳回/存疑
+#   severity: P0/P1/P2/P3   column: A/B（agent 自报的已查证/待核实）   verdict: 采纳/驳回/存疑
 #   verified: 成立/不成立/待定（Claude 亲验结果）   unique: 独家/共同（是否只有这一家发现）
 codev_finding_add() {
   # 必须是 -eq：-ge 会放过没加引号的多词描述（"漏 tenant_id" 拆成 3 个实参），写出 13 列以外的坏行。
   [ $# -eq 12 ] || { echo "用法: codev_finding_add repo doc round agent model id severity column verdict verified unique desc（12 个实参，描述记得加引号）" >&2; return 1; }
+  case "$7"  in P0|P1|P2|P3) ;; *) echo "codev_finding_add: 第 7 个实参（severity）须为 P0/P1/P2/P3，收到「$7」" >&2; return 1;; esac
+  case "$8"  in A|B) ;; *) echo "codev_finding_add: 第 8 个实参（column）须为 A/B，收到「$8」" >&2; return 1;; esac
   # 【枚举校验】三个判定列必须是中文枚举：codev_stats 只认中文，写成 adopted/yes 会被静默计 0，
   # 台账看着有行、统计却全是零（实测本机 48 行 adopted + 129 行 yes 就是这么来的，跨会话累积、
   # 事后才发现）。宁可当场拒收让调用方改对，也不要留一条永远不会被统计到的行。
@@ -794,7 +1127,7 @@ codev_round_trend() {
     $2==r && $3==d {
       k=rk($4); if (k=="") next
       k=k+0
-      n[k]++; if ($8=="P1") { p1[k]++; if ($11=="成立") ok[k]++ }
+      n[k]++; if ($8=="P0" || $8=="P1") { p1[k]++; if ($11=="成立") ok[k]++ }
       if (!index("," ag[k] ",", "," $5 ",")) ag[k]=(ag[k]=="" ? $5 : ag[k] "," $5)
       if (k+0 > max) max=k+0
     }
@@ -827,7 +1160,7 @@ codev_stats() {
   if (set -o pipefail; LC_ALL=C awk -F'\t' -v r="$repo" '
     r=="" || $2==r {
       k=$5 "\t" $6; n[k]++
-      if ($8=="P1") { p1[k]++; if ($11=="成立") ok[k]++ }
+      if ($8=="P0" || $8=="P1") { p1[k]++; if ($11=="成立") ok[k]++ }
       if ($12=="独家" && $11=="成立") u[k]++
       if ($10=="采纳") a[k]++
     }
@@ -1041,7 +1374,7 @@ codev_prev_round_commit() {
 # 自动过滤掉上一轮已归档且本轮未重新准备/未改动的陈旧 agent 文件，避免跨轮污染。
 codev_archive() {
   [ $# -eq 2 ] || { echo "用法: codev_archive slug round" >&2; return 1; }
-  local slug="$1" raw_r="$2" round="" suffix="" rdir="" root gitdir aroot dest f files stage state_file
+  local slug="$1" raw_r="$2" round="" suffix="" rdir="" root gitdir aroot dest_dir dest f files stage state_file legacy_state_file
   case "$raw_r" in
     challenge) rdir="challenge" ;;
     *-check)   round=$(codev_key_round "${raw_r%-check}" "⚠️ codev_archive") || return 1; rdir="r${round}-check" ;;
@@ -1062,20 +1395,22 @@ codev_archive() {
   fi
   slug=$(printf '%s' "$slug" | tr -c 'A-Za-z0-9._-' '-')
   case "$slug" in ''|.|..) echo "⚠️ 归档 slug 无效" >&2; return 1;; esac
-  dest="$aroot/.superpowers/codev/$slug/$rdir"
+  dest_dir="$aroot/.superpowers/codev/$slug"
+  dest="$dest_dir/$rdir"
   command -v python3 >/dev/null 2>&1 || { echo "⚠️ 原子发布归档需要 python3" >&2; return 1; }
-  mkdir -p "${dest%/*}" || return 1
-  stage=$(mktemp -d "${dest%/*}/.${rdir}.XXXXXX") || return 1
+  mkdir -p "$dest_dir" || return 1
+  stage=$(mktemp -d "$dest_dir/.${rdir}.XXXXXX") || return 1
   if ! git -C "$root" check-ignore -q ".superpowers/codev/$slug/$rdir/x" 2>/dev/null; then
     [ -n "$gitdir" ] && mkdir -p "$gitdir/info" && printf '.superpowers/\n' >> "$gitdir/info/exclude"
   fi
-  # 用 find 枚举并按 (aroot, slug) 过滤跨轮残留文件：多轮复用 CODEV_DIR 时，r1 跑过、r2 未参与的 agent 文件仍留在目录里；
+  # 用 find 枚举并按 (aroot, slug) 过滤跨轮残留文件：状态保存在 dest_dir/.archive-state.json 以便跨 CODEV_DIR 会话持久化；
   # 若其全部关联文件与调用序号同上一轮归档时完全一致，说明本轮未重跑，不拷进新轮次（同轮幂等重复调用仍使用同一基线）。
   files=$(mktemp "$CODEV_DIR/codev-archive.XXXXXX") || { rmdir "$stage"; return 1; }
-  state_file="$CODEV_DIR/.codev-archive-state.json"
-  if ! python3 - "$CODEV_DIR" "$state_file" "$aroot" "$slug" "$rdir" "select" > "$files" <<'CODEV_ARCHIVE_PY'
+  state_file="$dest_dir/.archive-state.json"
+  legacy_state_file="$CODEV_DIR/.codev-archive-state.json"
+  if ! python3 - "$CODEV_DIR" "$state_file" "$aroot" "$slug" "$rdir" "select" "$legacy_state_file" > "$files" <<'CODEV_ARCHIVE_PY'
 import glob, hashlib, json, os, re, sys
-cdir, sfile, aroot, slug, rdir, mode = sys.argv[1:]
+cdir, sfile, aroot, slug, rdir, mode, legacy_sfile = sys.argv[1:]
 scope = aroot + "\n" + slug
 pat = re.compile(r"^codev-(prompt|out|err|metrics|result)-(.+)\.(txt|json)$")
 by_agent = {}
@@ -1105,10 +1440,15 @@ def agent_sig(ag, items):
 
 cur_sigs = {ag: agent_sig(ag, items) for ag, items in by_agent.items()}
 state = {}
-if os.path.isfile(sfile):
+read_src = sfile if (os.path.isfile(sfile) and not os.path.islink(sfile)) else (
+    legacy_sfile if (os.path.isfile(legacy_sfile) and not os.path.islink(legacy_sfile)) else ""
+)
+if read_src:
     try:
-        with open(sfile, encoding="utf-8") as f:
-            state = json.load(f)
+        with open(read_src, encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                state = data
     except Exception:
         state = {}
 
@@ -1153,10 +1493,10 @@ CODEV_ARCHIVE_PY
     fi
     rm -rf "$stage"
   fi
-  # 发布成功后记录本轮归档快照基线，供同对象后续轮次识别未参与 agent 的残留文件。
-  python3 - "$CODEV_DIR" "$state_file" "$aroot" "$slug" "$rdir" <<'CODEV_ARCHIVE_COMMIT_PY' 2>/dev/null || true
-import hashlib, json, os, re, sys
-cdir, sfile, aroot, slug, rdir = sys.argv[1:]
+  # 发布成功后记录本轮归档快照基线，供同对象后续轮次（含跨 CODEV_DIR 会话）识别未参与 agent 的残留文件。
+  python3 - "$CODEV_DIR" "$state_file" "$aroot" "$slug" "$rdir" "$legacy_state_file" <<'CODEV_ARCHIVE_COMMIT_PY' 2>/dev/null || true
+import hashlib, json, os, re, sys, tempfile
+cdir, sfile, aroot, slug, rdir, legacy_sfile = sys.argv[1:]
 scope = aroot + "\n" + slug
 pat = re.compile(r"^codev-(prompt|out|err|metrics|result)-(.+)\.(txt|json)$")
 by_agent = {}
@@ -1177,15 +1517,33 @@ for ag, items in by_agent.items():
         h.update(f"{name}:{d}\0".encode("utf-8"))
     cur_sigs[ag] = h.hexdigest()
 state = {}
-if os.path.isfile(sfile):
+read_src = sfile if (os.path.isfile(sfile) and not os.path.islink(sfile)) else (
+    legacy_sfile if (os.path.isfile(legacy_sfile) and not os.path.islink(legacy_sfile)) else ""
+)
+if read_src:
     try:
-        with open(sfile, encoding="utf-8") as f: state = json.load(f)
-    except Exception: state = {}
+        with open(read_src, encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                state = data
+    except Exception:
+        state = {}
 rec = state.get(scope)
 prev_sigs = {} if rec is None else (rec.get("prev_sigs", {}) if rec.get("cur_round") == rdir else rec.get("last_sigs", {}))
-state[scope] = {"cur_round": rdir, "prev_sigs": prev_sigs, "last_sigs": cur_sigs}
-with open(sfile, "w", encoding="utf-8") as f:
-    json.dump(state, f)
+merged_last = dict(prev_sigs)
+merged_last.update(cur_sigs)
+state[scope] = {"cur_round": rdir, "prev_sigs": prev_sigs, "last_sigs": merged_last}
+pending = None
+try:
+    fd, pending = tempfile.mkstemp(prefix=".archive-state-", dir=os.path.dirname(sfile) or ".")
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(state, f)
+    os.replace(pending, sfile)
+    pending = None
+finally:
+    if pending is not None and os.path.exists(pending):
+        os.unlink(pending)
 CODEV_ARCHIVE_COMMIT_PY
   # 只有真的忽略掉了才这么说——评审原文含仓库 diff，被误 `git add -A` 进仓库比不归档更糟。
   if git -C "$root" check-ignore -q ".superpowers/codev/$slug/$rdir/x" 2>/dev/null; then
@@ -1195,12 +1553,12 @@ CODEV_ARCHIVE_COMMIT_PY
   fi
 }
 
-# codev_report <agent> <rc> <errfile> — 打印完成行 + 【按类别显式上报】+ 记账本。
+# codev_report <agent> [rc] [errfile] — 打印完成行 + 【按类别显式上报】+ 记账本。
 # 关键：让调用方（Claude）不会把"无输出"误判成模型卡死、也不会把额度耗尽误判成成功；
 # 超时(124)/额度/鉴权/turn/报错/空输出都清楚标注，并附 stderr 里的错误行原句（含 429 的重置时间）。
-# 若调用方设了 CODEV_T0（epoch 秒，codev_bg_* 会设），完成行附"用时 Ns"；能取到 token 就附。
+# 若调用方设了 CODEV_T0（epoch 秒，codev_bg_* 会设；未设则回退读 $CODEV_DIR/<agent>-t0），完成行附"用时 Ns"；能取到 token 就附。
 codev_report() {
-  local agent="$1" rc="$2" err="$3" out="$CODEV_DIR/codev-out-$1.txt" cls secs="" extra="" lines tk cost note="" unwrap_rc=0 v=""
+  local agent="$1" rc="${2:-0}" err="${3:-$CODEV_DIR/codev-err-$1.txt}" out="$CODEV_DIR/codev-out-$1.txt" cls secs="" extra="" lines tk cost note="" unwrap_rc=0 v="" t0="" osz=0 nlines=0
   # self / check 没有 CLI：正文要由编排器先用 Write 落进 codev-out-<agent>.txt 再 report；subagent 以错误结束
   # （API Error 529 Overloaded 等）时没有正文，要把错误原句写进 err 文件。9/11-9/25 六次把有报告的 G2 记成 empty，
   # 全是先 report 后落盘。所以：有 token 数、正文和 err 却都是空的 = 两样都没落盘，不记账、让调用方补齐再来。
@@ -1225,7 +1583,15 @@ codev_report() {
   if [ "$cls" != timeout ] && [ "$cls" != quota ] && [ "$cls" != auth ]; then
     case "$unwrap_rc" in 10) cls=turns;; 11|12) cls=error;; esac
   fi
-  [ -n "${CODEV_T0:-}" ] && secs=$(( $(date +%s) - CODEV_T0 ))
+  t0="${CODEV_T0:-}"
+  if [ -z "$t0" ] && [ -s "$CODEV_DIR/$agent-t0" ]; then
+    t0=$(head -n 1 "$CODEV_DIR/$agent-t0" 2>/dev/null | tr -d '[:space:]')
+  fi
+  case "$t0" in ''|*[!0-9]*) t0="";; *) [ "${#t0}" -le 18 ] || t0="";; esac
+  if [ -n "$t0" ]; then
+    secs=$(( $(date +%s) - t0 ))
+    [ "$secs" -lt 0 ] && secs=0
+  fi
   tk=$(codev_tokens "$agent")
   [ -n "$secs" ] && extra="用时 ${secs}s"
   [ -n "$tk" ] && extra="${extra:+$extra | }$tk"
@@ -1239,12 +1605,20 @@ codev_report() {
   case "$cls" in
     ok)      printf '✔ %s 完成 exit=0%s\n' "$agent" "$extra"
              [ -n "$lines" ] && { printf '  ⚠️ 但 stderr 含错误行（输出可能被截断，核对正文是否完整）:\n'; printf '%s\n' "$lines" | sed 's/^/  /'; }
+             if [ -s "$out" ]; then
+               osz=$(wc -c < "$out" 2>/dev/null | tr -d '[:space:]')
+               nlines=$(LC_ALL=C grep -c '[^[:space:]]' "$out" 2>/dev/null || echo 0)
+               if [ "${osz:-0}" -lt 300 ] && [ "${nlines:-0}" -le 1 ] && ! LC_ALL=C grep -qE '(^|[^A-Za-z])(PASS|FAIL|LGTM|P[0123])([^A-Za-z]|$)|✔|结论|发现|^#' "$out" 2>/dev/null; then
+                 printf '  ⚠️ 输出极短（仅 1 行 / %s 字节且无评审结论标记），可能为截断的开场白或未识别报错，核对原文勿直接当有效评审\n' "$osz"
+                 note="短输出待核"
+               fi
+             fi
              if [ "$agent" = self ] || [ "$agent" = check ]; then
                [ -z "$tk" ] && printf '  ⚠️ 未传有效 CODEV_TOKENS_%s（或为 0），本次子 agent 用量未计入账本\n' "$agent"
              fi
              if [ -s "$CODEV_DIR/codev-degraded-$agent" ]; then
                printf '  ⚠️ 该 agent 没有代码视野（%s），结论只基于提示词文本——按"无代码视野"降置信，B 栏假设别当已查证\n' "$(cat "$CODEV_DIR/codev-degraded-$agent" 2>/dev/null)"
-               note="退化:无代码视野"
+               note="${note:+$note; }退化:无代码视野"
              fi ;;
     timeout) printf '⏭ %s 跳过（超时 rc=%s%s，撞 CODEV_TIMEOUT=%ss 安全网%s）→ 缩小核实范围/改路径引用少内联/或 export CODEV_TIMEOUT=1200 后重试\n' \
                "$agent" "$rc" "$([ "$rc" = 137 ] && printf '，进程 trap 了 TERM 由 -k 补 KILL')" "$CODEV_TIMEOUT" "${secs:+，用时 ${secs}s}" ;;
@@ -1261,6 +1635,7 @@ codev_report() {
              [ "$unwrap_rc" = 11 ] && echo "  结构化结果标记失败，进程退出码 0 不代表评审成功"
              [ "$unwrap_rc" = 12 ] && echo "  结构化结果未能完成解析或保存，原文保留；修复 Python/存储故障后重试，不能据此认定评审完成"
              if [ -n "$lines" ]; then printf '%s\n' "$lines" | sed 's/^/  /'; elif [ -s "$err" ]; then tail -n 5 "$err" 2>/dev/null | sed 's/^/  /'; else echo "  (无 stderr)"; fi
+             [ "$rc" = "127" ] && echo "  → 命令或依赖未找到（exit=127，多为非交互 subshell 缺 PATH）：核对 ~/.local/bin、/opt/homebrew/bin 或 CLI 安装路径"
              case "$lines" in *"context canceled"*) echo "  → reasonix 上游断流/被掐，多为提示词过大；缩到 ≤45KB 或改路径引用后重试一次";; esac ;;
   esac
   if [ "$cls" = quota ]; then
@@ -1325,8 +1700,8 @@ codev_hash() {
 # 没变化 → 命中同一个目录 → 保住"每个签名只 tar 一次"的收益。
 codev_master_path() {
   local root sig h base
-  root=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
-  [ -n "$root" ] || return 1
+  root=$(git rev-parse --show-toplevel 2>/dev/null) || { printf '%s' "当前目录非 git 仓库" > "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null; return 1; }
+  [ -n "$root" ] || { printf '%s' "当前目录非 git 仓库" > "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null; return 1; }
   # 工作区签名：HEAD + `git status --porcelain`（哪些文件脏了）+ 【脏文件的实际内容】（git diff HEAD 覆盖
   # tracked 的已暂存/未暂存改动，未跟踪文件直接 cat）。只哈希 porcelain 是不够的：它只有状态字母 + 路径，
   # 同一个已脏文件再改几行，porcelain 一个字节都不变 → 命中旧母本 → agent 读到上一轮快照（实测三次连改同路径）。
@@ -1363,6 +1738,7 @@ codev_master_path() {
 # codev_repo_master — 把工作区铺成【母本】 ${CODEV_MASTER}（每个签名只做一次，已存在就直接复用；建成后 chmod -R a-w）。
 # 返回 0=可用，1=不可用（非 git / 超闸门 / 失败）。
 codev_repo_master() {
+  rm -f "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null
   codev_master_path || return 1     # 先按仓库+工作区状态定母本路径，避免复用到别的树
   if [ -d "$CODEV_MASTER" ]; then           # 已铺好，复用
     # 上一个 builder 若在 mv 之后、chmod 之前被杀，母本是可写的；复用前补一次 a-w（只有发布者会碰母本，补权限无竞争）。
@@ -1420,7 +1796,7 @@ codev_repo_master() {
       fi
     fi
     waited=$((waited+1))
-    [ "$waited" -gt 300 ] && return 1       # 等超过 ~300s 判失败（母本再大也该好了），退回 text 模式
+    [ "$waited" -gt 300 ] && { printf '%s' "等待母本锁超时（>300s）" > "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null; return 1; }       # 等超过 ~300s 判失败（母本再大也该好了），退回 text 模式
     sleep 1
   done
   # 记下持锁者 pid，供上面的 kill -0 判活，也供放锁时确认是自己的锁。【不能用 $$】：fan-out 的 N 个
@@ -1436,6 +1812,7 @@ codev_repo_master() {
     # 写不进 pid 就【放弃】：带着空 pid 的锁 3 分钟后会被等待者按"持锁者已死"回收，两个 builder 并存。
     # 原来退回 me=$$ 继续构建正是这个窗口。放掉锁、退回 text 模式，比赌会话目录马上恢复可写更稳。
     rm -rf "$lock" 2>/dev/null
+    printf '%s' "母本锁 pid 写入失败" > "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null
     echo "⚠️ 母本锁 pid 写入失败（$lock 不可写？），放弃铺母本，退回 text 模式" >&2
     return 1
   fi
@@ -1462,7 +1839,10 @@ codev_repo_master() {
     # 注：本机 xargs 空输入不执行命令（实测），故空仓库不会让 du 误measure整个 cwd；
     # 但【别指望 `|| true` 挡这个】——它只吞退出码，不阻止命令被空跑。若移植到会空跑的
     # xargs 版本上，需改成先判文件列表是否为空。
-    [ "${sz:-0}" -gt "$CODEV_MAX_COPY_KB" ] 2>/dev/null && exit 1
+    if [ "${sz:-0}" -gt "$CODEV_MAX_COPY_KB" ] 2>/dev/null; then
+      printf '%s' "工作区体积 ${sz}KB 超闸门 ${CODEV_MAX_COPY_KB}KB" > "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null
+      exit 1
+    fi
     echo "$me" >> "$CODEV_MASTER.builders" 2>/dev/null   # 进入临界区的 builder 记一行：测试据此断言"单一赢家"
     # 先解到 .partial 再原子改名：万一进程在解压中途被杀，留下的是 .partial，
     # 下次不会被 `[ -d "$CODEV_MASTER" ]` 误判成"已铺好"而让 agent 读到半个仓库。
@@ -1504,7 +1884,7 @@ codev_repo_master() {
             done; } \
         | tar -cf - --null -T - --no-recursion \
         | ( cd "$part" && tar -xf - ) ) 2>/dev/null \
-      || { rm -rf "$part"; exit 1; }
+      || { rm -rf "$part"; printf '%s' "tar 打包母本失败" > "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null; exit 1; }
     # 【P1 修复：symlink 穿透】tar 原样保留 tracked symlink。若仓库含指向仓库外的绝对路径
     # 链接，agent 经 ./repo/link 就能读到沙盒外的真实文件；更糟的是【能写穿】——实测
     # `chmod -R a-w` 之后 `echo X > repo/link` 仍成功改掉了真实目标（chmod 只改 symlink
@@ -1565,6 +1945,7 @@ codev_repo_master() {
     # 探针：mkdir 成功就是不安全，rmdir 成败不参与判定（原来写 mkdir && rmdir，rmdir 失败反而判成安全、还留下探针目录）。
     probe=; if mkdir "$CODEV_MASTER/.codev-probe" 2>/dev/null; then probe=1; rmdir "$CODEV_MASTER/.codev-probe" 2>/dev/null; fi
     if [ -n "$probe" ] || [ -n "$(find "$CODEV_MASTER" \( -type f -o -type d \) -perm -u+w 2>/dev/null | head -1)" ]; then
+      printf '%s' "母本 chmod -R a-w 权限锁定未生效" > "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null
       echo "⚠️ 母本 chmod -R a-w 未完全生效，放弃副本模式" >&2
       chmod -R u+w "$CODEV_MASTER" 2>/dev/null; rm -rf "$CODEV_MASTER"; exit 1
     fi
@@ -1573,6 +1954,7 @@ codev_repo_master() {
   if [ "$rc" = 2 ]; then
     holder=$(cat "$lock/pid" 2>/dev/null); [ -n "$lock" ] && [ "$holder" = "$me" ] && rm -rf "$lock" 2>/dev/null
     if [ -z "${CODEV_MASTER_RETRIED:-}" ]; then CODEV_MASTER_RETRIED=1; codev_repo_master; rc=$?; unset CODEV_MASTER_RETRIED; return $rc; fi
+    printf '%s' "铺母本期间工作区持续变化" > "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null
     echo "⚠️ 铺母本期间工作区持续变化，退回 text 模式" >&2; return 1
   fi
   # 放锁：无论上面成败都执行。用 rm -rf 而不是 rmdir——锁目录里有 pid 文件（非空），
@@ -1609,11 +1991,11 @@ codev_repo_copy() {
   # 否则 rm 在只读子树上失败、残缺目录还在，下一步 cp -R 就又变成"拷进内部"（实测 rm 报 Permission denied）。
   cp -c -R "$CODEV_MASTER" "$sbox/repo" 2>/dev/null \
     || { chmod -R u+w "$sbox/repo" 2>/dev/null; rm -rf "$sbox/repo"; cp -R "$CODEV_MASTER" "$sbox/repo" 2>/dev/null; } \
-    || { chmod -R u+w "$sbox/repo" 2>/dev/null; rm -rf "$sbox/repo"; return 1; }   # 失败也自清理：否则 text 模式下会残留半个 repo
+    || { chmod -R u+w "$sbox/repo" 2>/dev/null; rm -rf "$sbox/repo"; printf '%s' "cp/clone 拷贝副本失败" > "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null; return 1; }   # 失败也自清理：否则 text 模式下会残留半个 repo
   chmod -R a-w "$sbox/repo" 2>/dev/null   # 纵深防御：误写立即报错，而不是静默改副本
   probe=; if mkdir "$sbox/repo/.codev-probe" 2>/dev/null; then probe=1; rmdir "$sbox/repo/.codev-probe" 2>/dev/null; fi   # mkdir 成功即不安全
   if [ -n "$probe" ] || [ -n "$(find "$sbox/repo" \( -type f -o -type d \) -perm -u+w 2>/dev/null | head -1)" ]; then   # mode 位 + 有效权限探针
-    chmod -R u+w "$sbox/repo" 2>/dev/null; rm -rf "$sbox/repo"; return 1
+    chmod -R u+w "$sbox/repo" 2>/dev/null; rm -rf "$sbox/repo"; printf '%s' "副本 a-w 权限锁定未生效" > "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null; return 1
   fi
   return 0
 }
@@ -1626,10 +2008,10 @@ codev_repo_copy() {
 # 未登记的 agent 标签不校验（库不认识它的参数），由调用方自负。
 codev_readonly_argv_check() {
   local agent="$1"; shift
-  local a prev="" req="" have=0 tools="" tools_seen=0 sub="" afile="" afiles=0 dis="," tools_n=0 dis_n=0
+  local a prev="" req="" have=0 tools="" tools_seen=0 sub="" afile="" afiles=0 dis="," tools_n=0 dis_n=0 codex_ap=0 codex_val="" codex_end=0
   case "$agent" in
     dsh)
-      local dsh_phase=0 dsh_arg_pos=0 dsh_expect="" dsh_prof="" dsh_prof_n=0 dsh_pfile="" dsh_patch_n=0
+      local dsh_phase=0 dsh_arg_pos=0 dsh_expect="" dsh_prof="" dsh_prof_n=0 dsh_pfile="" dsh_patch_n=0 dsh_json=0
       for a in "$@"; do
         case "$a" in
           --yolo|-y|--dangerously-skip-permissions|--dangerously-bypass-approvals-and-sandbox|--full-auto|--auto|--dangerously-skip-permissions=*|--always-approve)
@@ -1676,7 +2058,8 @@ codev_readonly_argv_check() {
           --profile=*) dsh_prof="${a#--profile=}"; dsh_prof_n=$((dsh_prof_n + 1)) ;;
           --patch) dsh_expect=patch ;;
           --patch=*) dsh_pfile="${a#--patch=}"; dsh_patch_n=$((dsh_patch_n + 1)) ;;
-          --json|-h|--help|-V|--version) ;;
+          --json) dsh_json=1 ;;
+          -h|--help|-V|--version) ;;
           -*) ;;
           *)
             if [ "$dsh_arg_pos" = 1 ]; then
@@ -1687,6 +2070,7 @@ codev_readonly_argv_check() {
       [ -z "$dsh_expect" ] || { echo "dsh 选项缺少参数值（--${dsh_expect}）"; return 1; }
       [ "$dsh_prof_n" = 1 ] && [ "$dsh_prof" = headless ] || { echo "dsh 须恰好指定 --profile headless（或首参 headless），收到「${dsh_prof:-<未指定>}」(次数=${dsh_prof_n})"; return 1; }
       [ "$dsh_patch_n" = 1 ] || { echo "dsh 须恰好指定一个 --patch 只读补丁（现有 ${dsh_patch_n} 个）"; return 1; }
+      [ "$dsh_json" = 1 ] || { echo "dsh 须带 --json 以输出结构化 NDJSON 与精确 token 计量"; return 1; }
       case "$dsh_pfile" in /*) ;; *) echo "dsh 的 --patch 须是绝对路径（沙盒 cwd 下相对路径指向别的文件）：$dsh_pfile"; return 1 ;; esac
       codev_dsh_patch_file_ok "$dsh_pfile" || return 1
       return 0 ;;
@@ -1705,9 +2089,35 @@ codev_readonly_argv_check() {
     esac
     case "$agent" in
       codex)
-        [ -z "$sub" ] && case "$a" in exec|review) sub="$a";; esac
-        case "$prev:$a" in -s:read-only|--sandbox:read-only) have=1;; esac
-        case "$a" in --sandbox=read-only|-s=read-only) have=1;; esac ;;
+        if [ "$codex_end" = 0 ]; then
+          if [ "$a" = -- ]; then
+            codex_end=1
+          else
+            [ -z "$sub" ] && case "$a" in exec|review) sub="$a";; esac
+            case "$prev:$a" in
+              -s:read-only|--sandbox:read-only) have=1;;
+              -a:*|--ask-for-approval:*)
+                [ "$a" = never ] || { echo "codex 不接受非 never 的 ${prev} ${a}"; return 1; } ;;
+              -c:*|--config:*)
+                codex_val=$(printf '%s' "$a" | tr -d '[:space:]')
+                case "$codex_val" in
+                  'approval_policy="never"'|"approval_policy='never'"|'approval_policy=never') codex_ap=1 ;;
+                  approval_policy=*) echo "codex 不接受非 never 的 ${a}"; return 1 ;;
+                esac ;;
+            esac
+            case "$a" in
+              --sandbox=read-only|-s=read-only) have=1;;
+              -a=*|--ask-for-approval=*)
+                [ "${a#*=}" = never ] || { echo "codex 不接受非 never 的 ${a}"; return 1; } ;;
+              -c=*|--config=*)
+                codex_val=$(printf '%s' "${a#*=}" | tr -d '[:space:]')
+                case "$codex_val" in
+                  'approval_policy="never"'|"approval_policy='never'"|'approval_policy=never') codex_ap=1 ;;
+                  approval_policy=*) echo "codex 不接受非 never 的 ${a}"; return 1 ;;
+                esac ;;
+            esac
+          fi
+        fi ;;
       gemini)   case "$prev:$a" in --approval-mode:plan) have=1;; esac; [ "$a" = --approval-mode=plan ] && have=1 ;;
       reasonix) case "$prev:$a" in --permission-mode:read-only) have=1;; esac; [ "$a" = --permission-mode=read-only ] && have=1 ;;
       opencode) case "$prev:$a" in --agent:plan) have=1;; esac; [ "$a" = --agent=plan ] && have=1 ;;
@@ -1736,7 +2146,8 @@ codev_readonly_argv_check() {
   case "$agent" in
     codex)
       [ "$sub" = review ] && return 0                         # review 子命令实测默认 read-only 沙盒（不吃 -s）
-      [ "$have" = 1 ] || { echo "codex exec 缺 -s read-only"; return 1; } ;;
+      [ "$have" = 1 ] || { echo "codex exec 缺 -s read-only"; return 1; }
+      [ "$codex_ap" = 1 ] || { echo "codex exec 缺 -c 'approval_policy=\"never\"'"; return 1; } ;;
     gemini)   [ "$have" = 1 ] || { echo "gemini 缺 --approval-mode plan"; return 1; } ;;
     reasonix) [ "$have" = 1 ] || { echo "reasonix 缺 --permission-mode read-only（不带时默认 workspace-write，实测可写工作区）"; return 1; } ;;
     opencode) [ "$have" = 1 ] || { echo "opencode 缺 --agent plan"; return 1; } ;;
@@ -1936,7 +2347,7 @@ codev_prepare_call() {
   (
     umask 077
     : > "$out" && : > "$err" && chmod 600 "$out" "$err" &&
-    rm -f "$CODEV_DIR/codev-metrics-$agent.json" "$CODEV_DIR/codev-result-$agent.json" "$out.unwrap" "$CODEV_DIR/codev-degraded-$agent" &&
+    rm -f "$CODEV_DIR/codev-metrics-$agent.json" "$CODEV_DIR/codev-result-$agent.json" "$out.unwrap" "$CODEV_DIR/codev-degraded-$agent" "$CODEV_DIR/$agent-t0" "$CODEV_DIR/$agent-model" &&
     date +%s > "$CODEV_DIR/codev-call-$agent" &&
     printf '%s:%s\n' "$(date +%s)" "$$" >> "$CODEV_DIR/.codev-prep-$agent"
   ) || { echo "⚠️ 无法准备 $agent 的输出/计量文件，未启动调用" >&2; return 1; }
@@ -2000,14 +2411,18 @@ codev_bg_sandboxed() {
     # 想要副本却没铺成（超闸门 / 非 git / 铺失败；钉子不匹配已在上面中止）= 【退化】：agent 只能对着提示词猜。9/11-9/25 的
     # 会话里这种情况只在 ▶ 行露一次脸，收尾翻牌仍是 ✔、账本无痕，综合时被当成"看过代码的评审"。
     # 留个标记让 codev_report 在 ✔ 后追加警告并写进账本备注；用户显式 text 模式不算退化。
-    [ "$CODEV_SANDBOX_MODE" = repo ] && printf '%s' "副本没铺成，退回隔离空目录（超闸门 / 非 git / 铺失败）" > "$CODEV_DIR/codev-degraded-$agent" 2>/dev/null
+    if [ "$CODEV_SANDBOX_MODE" = repo ]; then
+      local _rsn
+      _rsn=$(cat "$CODEV_DIR/codev-master-fail-reason" 2>/dev/null)
+      printf '%s' "${_rsn:-副本没铺成，退回隔离空目录（超闸门 / 非 git / 铺失败）}" > "$CODEV_DIR/codev-degraded-$agent" 2>/dev/null
+    fi
   fi
   # 用 printf 传 ${mode}：变量展开【紧邻全角字符】时 bash 在 UTF-8 locale 下会误扫、吞掉后半行
   # （实测 echo "…（${mode}）" 只输出到"启动（"就截断）。同 codev_report 里 $rc 的处理。
   printf '▶ %s 启动: %s\n' "$agent" "$mode"
   # umask 077 放进子 shell：输出含 diff/可能密钥仅本人可读，且【不把 umask 泄漏给调用方 shell】。
   CODEV_T0=$(date +%s)
-  ( umask 077; cd "$sbox" && codev_run "$@" < /dev/null > "$out" 2>"$err" ); rc=$?
+  ( umask 077; codev_augment_subshell_path; cd "$sbox" && codev_run "$@" < /dev/null > "$out" 2>"$err" ); rc=$?
   # 副本被 chmod a-w，rm 需要先恢复目录写权限；空值守卫防 mktemp 失败时 rm -rf ""
   [ -n "$sbox" ] && { chmod -R u+w "$sbox" 2>/dev/null; rm -rf "$sbox"; }
   codev_report "$agent" "$rc" "$err" # 捕【agent】退出码，不是 rm 的
@@ -2034,7 +2449,7 @@ codev_bg_native() {
   local rc
   # umask 077 放进子 shell：不把 umask 泄漏给调用方 shell（前台/内联退化场景会残留 0600）。
   CODEV_T0=$(date +%s)
-  ( umask 077; codev_run "$@" < /dev/null > "$out" 2>"$err" ); rc=$?
+  ( umask 077; codev_augment_subshell_path; codev_run "$@" < /dev/null > "$out" 2>"$err" ); rc=$?
   codev_report "$agent" "$rc" "$err"
 }
 
@@ -2102,17 +2517,20 @@ codev_auth_codex() {
 # codex 命中时顺带跑 codev_auth_codex 附上鉴权结论（AUTH_OK/AUTH_FAILED），
 # 便于 Claude 把未鉴权的 codex 提前剔出可选项，不浪费一轮后台任务。
 codev_probe() {
-  local c r
+  local c r cd=""
   codev_sbox_gc          # 顺手回收上一轮被杀进程漏下的沙盒（含仓库副本，会堆磁盘）
   for c in codex gemini reasonix qoderclicn opencode codebuddy pi grok kimi dsh; do
     if command -v "$c" >/dev/null 2>&1; then
       r=$(codev_ledger_recent "$c")
-      if [ "$c" = codex ]; then echo "OK   codex ($(codev_auth_codex))${r:+  近期: $r}"; else echo "OK   $c${r:+  近期: $r}"; fi
+      cd=""; case "$r" in *quota*) cd=$(codev_ledger_cooldown "$c");; esac
+      if [ "$c" = codex ]; then echo "OK   codex ($(codev_auth_codex))${r:+  近期: $r}${cd:+  $cd}"; else echo "OK   $c${r:+  近期: $r}${cd:+  $cd}"; fi
     else
       echo "MISS $c"
     fi
   done
-  r=$(codev_ledger_recent self); echo "OK   self（本 agent 的 fresh-subagent 做 G2 自评，不耗外部额度；G1 自查另以 check 记台账。见 SKILL 通用机制 G）${r:+  近期: $r}"
+  r=$(codev_ledger_recent self)
+  cd=""; case "$r" in *quota*) cd=$(codev_ledger_cooldown self);; esac
+  echo "OK   self（本 agent 的 fresh-subagent 做 G2 自评，不耗外部额度；G1 自查另以 check 记台账。见 SKILL 通用机制 G）${r:+  近期: $r}${cd:+  $cd}"
   echo "timeout -> ${CODEV_TO:-MISSING}（CODEV_TIMEOUT=${CODEV_TIMEOUT}s）"
   [ -s "$CODEV_LEDGER" ] && echo "账本 -> ${CODEV_LEDGER}（近期类别：ok/quota/auth/turns/timeout/empty/error；连续 quota 的 agent 别放进推荐组合）"
   [ -s "$CODEV_FINDINGS" ] && echo "发现台账 -> ${CODEV_FINDINGS}（codev_stats 看每个 agent/模型的 P1 亲验成立率）"

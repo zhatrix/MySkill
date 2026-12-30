@@ -99,7 +99,7 @@ bash/zsh 都能正常跑。
 ```
 流程：自动定 base（`@{u}` → `origin/HEAD` → `main`… 回退链，会验证 commit 存在）
 → **Claude 自查（G1）**（第 1 轮全量、第 2 轮起小改免跑/大改轻量 diff-only，硬限 ≤20 次工具调用，明显问题先修）→ 组提示词 → **secret 扫描**（扫的是修完之后的版本）
-→ 外部 agent 并行评审（重型首轮推荐 `codex + codebuddy`、小型首轮先用免费 `codebuddy`、第 2 轮起单跑 `codex`；G2 `self` 默认关闭且与同轮 `check` 互斥，仅无外部可用且未跑 `check` 或显式指定时启用）→ **事实核查回填**（把 agent 标注的"需核实假设"逐条查证）→ 综合出
+→ 外部 agent 并行评审（重型首轮推荐 `codex + dsh/codebuddy`、小型首轮先用免费 `codebuddy`/`dsh`、第 2 轮起单跑 `codex`；G2 `self` 默认关闭且与同轮 `check` 互斥，仅无外部可用且未跑 `check` 或显式指定时启用）→ **事实核查回填**（把 agent 标注的"需核实假设"逐条查证）→ 综合出
 **一致性矩阵 + PASS/FAIL 门禁**（出现 P1/critical 即 FAIL）→ 问你要不要让 Claude 修复确认的问题。
 
 - codex 用原生 `codex review`（只读，从仓库根跑，自己跑 `git diff`）。
@@ -176,7 +176,7 @@ brainstorm → 编码 → review → 小结，**每个阶段之间会停下等�
 | 提示"未检测到任何外部 agent CLI" | 一个都没装，按第 2.1 节装并登录 |
 | `timeout -> MISSING` | 没装 coreutils，`brew install coreutils`；不装则慢 agent 会被跳过 |
 | 某 agent 超时被跳过 | 已默认后台+medium；仍超时可降强度/精简范围重试。不阻塞其它 agent |
-| codebuddy 无输出/超时 | 先看翻牌类别：`⛔ 额度/限流`（429，错误串带重置时间）到点再试；`⚠️ turn 预算耗尽` 用 `--max-turns 64` + 核实清单收窄到 3-5 条；提示词压到 25KB 内。仍不行则跳过 |
+| codebuddy 无输出/超时 | 先看翻牌类别：`⛔ 额度/限流`（429，错误串带重置时间）到点再试；`⚠️ turn 预算耗尽` 固定 `-m hy4flash-free` 并改 `--max-turns 96` + 核实清单收窄到 3-5 条；提示词压到 25KB 内。仍不行则跳过 |
 | opencode 迟迟不返回 | 本机实测极慢（早期未加超时封装时，最小任务 15 分钟仍未返回）。现在走后台 + `timeout 600`，超时即被斩并标 `⏭ 跳过`。当可选 agent 用，不阻塞综合 |
 | agent 说"无法验证 / 前提不可知" | 不应再频繁出现——沙盒里有 `./repo` 只读副本可查。若仍出现，Claude 会在综合前逐条替它查证（事实核查回填），不会直接判 FAIL |
 | 磁盘里堆了 `codev-sbox.*` | 进程被杀时收尾没跑到留下的；下次 `/codev` 启动会自动清理超 60 分钟且 owner 进程已死的，超 7 天的不看进程一律清（会话目录 `codev.*` 则是超 24 小时且无文件活动） |
@@ -223,7 +223,7 @@ codev/
 
 | 档 | agent | 只读保障 | 跑在哪 |
 |---|---|---|---|
-| **原生只读** | codex、gemini | codex：OS 沙盒（`exec -s read-only`，`review` 默认即只读）；gemini：CLI 策略强制（`--approval-mode plan`，不注册 shell，无 OS 兜底） | 真实仓库根 |
+| **原生只读** | codex、gemini | codex：OS 沙盒（`exec -s read-only -c 'approval_policy="never"'`，`review` 默认即只读）；gemini：CLI 策略强制（`--approval-mode plan`，不注册 shell，无 OS 兜底） | 真实仓库根 |
 | **隔离沙盒** | qoderclicn、codebuddy、pi、grok、kimi、reasonix、dsh | 沙盒 + CLI 层只读（前五家工具白名单——kimi 的白名单写在 `--agent-file` 档案里，reasonix `--permission-mode read-only`，dsh `codev_dsh_patch_file` 只读补丁并禁用 shell/web）+ 提示词边界 | `mktemp -d` 沙盒，内含 `./repo` 只读副本 |
 | **隔离沙盒（旗标弱）** | opencode | 沙盒 + `--agent plan`（bash 实际可用，写入只靠模型按系统提示词自觉拒绝；CLI 层禁 bash 与免费模型不兼容）+ 提示词边界 | 同上 |
 
@@ -255,7 +255,7 @@ codev/
 让 Claude 用 `CODEV_SANDBOX_MODE=text` 退回"只喂提示词文本"（代价：那四个 agent 重新变瞎；对 codex/gemini 无效，
 它们要靠 `--agents` 排除）。
 
-副本超过体积闸门（`CODEV_MAX_COPY_KB`，默认 100MB、上限 1GB）或当前不是 git 仓库时，会自动退回空目录模式，
+副本超过体积闸门（`CODEV_MAX_COPY_KB`，默认 500MB、上限 1GB）或当前不是 git 仓库时，会自动退回空目录模式，
 启动行 `▶` 会标出实际用的是哪种。
 
 **每个 agent 拿到的是独立副本**：每个（仓库 + 工作区内容）签名只铺一份"母本"（改了代码再评自动换新母本），各 agent 从母本 `cp -c`
