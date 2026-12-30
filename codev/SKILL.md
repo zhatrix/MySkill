@@ -184,13 +184,13 @@ codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAI
 在任何要并行调用外部 agent 的节点，先用 AskUserQuestion 让用户确认**两件事**：
 
 **A1. 调用哪些 agent**（给推荐组合；**先看 Step 0 账本的近期结果与 `codex` 余量，再套下面的分层默认**）：
-- review / 文档评审**第 1 轮（重型 spec / 架构设计 / `M,L` 复杂计划，且 `codex` 余量充足）**：默认推荐 `codex`（主力，真仓库，贡献 25.5% 独家成立 P1、中位 204s；首轮介入直接拦截深层并发/事务/锁序 P1，避免 R2 推翻返工）+ `codebuddy`（`hy4flash-free` 免费 0 USD、沙盒副本、`--effort minimal`、提示词 ≤25KB，低成本补列名/签名/路径交叉核对；调用前先 Read `references/agents-extra.md`，备选 `qoderclicn`）。
-- review / 文档评审**第 1 轮（`S` 小型计划 / 局部小改动，或 `codex` 窗口余量低 ≤20%）**：先推零成本 `codebuddy`（或 `qoderclicn`）做首轮外部过滤，把稀缺 `codex` 额度留给第 2 轮收口验签。
-- review / 文档评审**第 N ≥ 2 轮**默认推荐：**仅 `codex` 单外部评审**（配合按改动体量分层的 G1，见机制 G）。`codebuddy` / `reasonix` 第 2 轮起自动剔除，只在用户显式点名、`--keep-all-agents` 或 `codex` 限流需换家补位时保留。
-- `reasonix`（DeepSeek 按量计费，单次中位 5.3M tokens / ~2 CNY，56 次 113.76 CNY 仅占全场 1.6% 独家成立 P1、48/54 轮零独家 P1）：**移出常规 review 首轮默认推荐**，仅用于 `brainstorm` 异构方案发散、用户点名，或 `codex` 与 `codebuddy`/`qoderclicn` 均冷却时的外部兜底。
-- brainstorm / challenge 默认推荐：`codex` + `reasonix`（`challenge` 也可配免费 `codebuddy` 或 `qoderclicn`）。
-- consult 默认推荐：用户指定的那个；未指定则给 `codex` + 1 个可用备选（优先免费 `codebuddy`）。
-- **其余低频 / 备选池**（`pi` / `gemini` / `grok` / `kimi` / `opencode` / `dsh`）：`dsh`（DeepSeek Harness，默认 `deepseek-flash`、`≤50KB`、只读补丁 + `--json` 精确计 token）可作为低开销异构外部评审；其余五家易撞免费/5h 配额、503 过载或慢速，默认不进推荐组合；**凡调用 `codebuddy` 或以上六家备选 CLI，必须先 Read `references/agents-extra.md` 取精确只读命令**。
+- review / 文档评审**第 1 轮（重型 spec / 架构设计 / `M,L` 复杂计划，且 `codex` 余量充足）**：默认推荐 `codex`（主力，真仓库，贡献核心独家 P0/P1、中位 113s）+ `dsh`（`deepseek-flash`、`14/14` 成功、48/48 P1 亲验成立、`≤50KB`、必须 `--json`）或免费 `codebuddy`（显式 `-m hy4flash-free` 0 USD、83/84 成功 0 超时、`--effort minimal`、`--max-turns 24/96`、提示词 `≤25KB`；调用前先 Read `references/agents-extra.md`）。
+- review / 文档评审**第 1 轮（`S` 小型计划 / 局部小改动，或 `codex` 窗口余量低 ≤20%）**：先推 `codebuddy`（`-m hy4flash-free`）与 `dsh`（`deepseek-flash`）做首轮外部过滤与交叉验证，把稀缺 `codex` 额度留给第 2 轮收口验签。
+- review / 文档评审**第 N ≥ 2 轮**默认推荐：**仅 `codex` 单外部评审**（配合按改动体量分层的 G1，见机制 G）。`codebuddy` / `dsh` / `reasonix` 第 2 轮起自动剔除，只在用户显式点名、`--keep-all-agents` 或 `codex` 限流需换家补位时保留（换家优先 `dsh` + `codebuddy`）。
+- `reasonix`（DeepSeek 按量计费，单次中位 ~2.5 CNY，累计 140.55 CNY / 77 独家 P0/P1）：仅用于 `brainstorm` 异构方案发散、用户点名，或 `codex`/`dsh`/`codebuddy` 均不可用时的外部兜底。
+- brainstorm / challenge 默认推荐：`codex` + `dsh`（或 `reasonix` / `codebuddy`）。
+- consult 默认推荐：用户指定的那个；未指定则给 `codex` + 1 个可用备选（优先 `dsh` 或免费 `codebuddy`）。
+- **其余低频备选池**（`qoderclicn` / `pi` / `gemini` / `grok` / `kimi` / `opencode`）：近期高发配额重置、OAuth 过期、`provider.auth_error` 或 503/超时，默认不进推荐组合；**凡调用 `codebuddy` 或以上备选 CLI，必须先 Read `references/agents-extra.md` 取精确只读命令**。
 选项里明确写出"将调用 N 个外部 agent（消耗各自额度）"，账本里近期失败的 agent 在选项描述里注明类别与时间。
 只列 Step 0 中 `OK` 的**外部** agent。**G2 `self` 默认关闭且与同轮 G1 `check` 严格互斥**：当轮已跑 G1 `check` 时，即便 `codex` 限流也只换 `codebuddy` 等异构外部补位，**严禁叠跑同模型 G2 `self`**；仅在全部外部 CLI 均不可用且当轮未跑 G1 `check`（或用户显式传 `--agents ...,self`）时才启用 `self`（见通用机制 G）。
 **用户已用 `--agents` 或在对话里点名 → 不弹问，直接用。**
@@ -352,8 +352,7 @@ reasonix ≈ 12 分钟、pi ≈ 13 分钟、self/check ≈ 13 分钟（G1/G2 是
 - **分工模式**：按**关注面拼合**各 agent 结论（不做一致性矩阵，因无重叠），某块只有一个模型看过要
   标注"置信有限、无交叉验证"；
 - **先给每条发现编号** `r<轮次>-<agent>-<两位序号>`（如 `r2-codex-03`），矩阵、裁决、回归核对、已驳回清单全部引用编号
-  （synthesis.md 0.4）；综合完成后逐条 `codev_finding_add` 记入发现台账（doc 列 = 归档 slug、轮次 = 数字、agent = 小写标签，
-  三处写错库会当场拒收）。**默认单判断者模式只记 `findings.tsv`，不调用 `codev_opinion_add`**；仅在用户显式启用**双判断者模式**
+  （synthesis.md 0.4）；综合完成后逐条 `codev_finding_add` 记入发现台账（doc 列 = 归档 slug、轮次 = 数字、agent = 小写标签、severity = `P0/P1/P2/P3`、column = `A/B`，写错库会当场拒收）。**默认单判断者模式只记 `findings.tsv`，不调用 `codev_opinion_add`**；仅在用户显式启用**双判断者模式**
   （如 Claude + Codex 对去重问题做第二阶段独立投票）时，才对同一编号用 `codev_opinion_add` 记各方提出与判断立场，并用 `codev_opinions` 核对一致修法；
 - **P1 采纳前必须 Claude 亲验前提**（synthesis.md 0.6，**不分 A/B 栏**）：agent 标"已查证"的也翻过车
   （枚举存在≠路径可达、"同构"未看触发时序、grep 失败被说成"不存在"）；agent 之间矛盾**以代码为准**；
@@ -381,7 +380,7 @@ reasonix ≈ 12 分钟、pi ≈ 13 分钟、self/check ≈ 13 分钟（G1/G2 是
 **G2. 自评（默认关闭；与同轮 G1 `check` 严格互斥，仅作无外部兜底或显式点名）**：
 历史归档实测同轮双跑 `G1 check + G2 self` 消耗超 3,026 万主账号 tokens，且两者底层同属同一宿主模型、盲区同构（G2 仅占 8.2% 独家 P1）。
 因此强制执行**同轮 `check` / `self` 互斥铁律**：
-① **凡当轮已运行过 G1 `check`，严禁因 `codex` 撞 `quota`/`auth` 再起同模型 G2 `self`**——外部主力缺席时一律换可用异构外部 CLI（优先免费 `codebuddy` 或 `qoderclicn`）补位；若全部外部 CLI 均失效，则直接基于本轮 G1 `check` + 编排器核验给出单方受限结论（synthesis.md §0），不重复跑第二遍同模型 subagent；
+① **凡当轮已运行过 G1 `check`，严禁因 `codex` 撞 `quota`/`auth` 再起同模型 G2 `self`**——外部主力缺席时一律换可用异构外部 CLI（优先 `dsh` 或免费 `codebuddy`）补位；若全部外部 CLI 均失效，则直接基于本轮 G1 `check` + 编排器核验给出单方受限结论（synthesis.md §0），不重复跑第二遍同模型 subagent；
 ② **仅在当轮未运行 G1 `check`（如第 N ≥ 2 轮小改动跳过了 G1，或 brainstorm/consult）且全部外部 CLI 均不可用**时，启用 G2 `self` 兜底；
 ③ 用户显式点名 `--agents ...,self` 或明确要求产出「Claude vs 外部」一致率对比时按指示启用。
 启用时：把发给**沙盒 agent 的那份模板提示词**去掉「工作副本」段、前置只读声明，写入 `$CODEV_DIR/codev-prompt-self.txt`，交给 fresh subagent（标签 `self`），做前后双快照核对，收尾走同一套翻牌与账本：

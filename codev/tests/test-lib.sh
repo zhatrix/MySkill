@@ -306,7 +306,7 @@ chmod -R u+w "$SB" 2>/dev/null; rm -rf "$SB"; [ -e "$SB" ] && bad "沙盒删不�
 rm -rf "$REPO" "$T/codev-lock.txt"; rm_masters
 
 echo "27. 体积闸门：CODEV_MAX_COPY_KB 非法值退回默认、超 1GB 截到上限；超闸门时 codev_repo_master 返回 1 且不铺母本"
-r=$(CODEV_MAX_COPY_KB=abc; source "$LIB" 2>/dev/null; echo "$CODEV_MAX_COPY_KB"); [ "$r" = 102400 ] && ok "非法值 → 102400" || bad "非法值未退回" "$r"
+r=$(CODEV_MAX_COPY_KB=abc; source "$LIB" 2>/dev/null; echo "$CODEV_MAX_COPY_KB"); [ "$r" = 512000 ] && ok "非法值 → 512000" || bad "非法值未退回" "$r"
 r=$(CODEV_MAX_COPY_KB=9999999999; source "$LIB" 2>/dev/null; echo "$CODEV_MAX_COPY_KB"); [ "$r" = 1048576 ] && ok "超上限 → 1048576" || bad "未截到上限" "$r"
 REPO=$(mktemp -d -t codevrepo.XXXXXX)
 ( cd "$REPO" && git init -q && git config user.email t@t && git config user.name t && head -c 300000 /dev/zero | tr '\0' 'x' > big.txt && git add -A && git commit -qm i >/dev/null \
@@ -1501,6 +1501,115 @@ case "$r_pre" in *"⚠️ dsh 非零退出"*) ok "dsh pre-turn error 归为 erro
 # 49d codev_probe 探测 dsh
 r_pr=$(PATH=/nonexistent codev_probe 2>/dev/null)
 case "$r_pr" in *"MISS dsh"*|*"OK   dsh"*) ok "probe 列出 dsh";; *) bad "probe 没列 dsh" "$r_pr";; esac
+
+echo "50. 2026-12-30 使用审计修复：500MB 闸门与精确退化原因 + 子 shell PATH 补全/127 + report 默认参 + 限流/鉴权归类 + dsh --json 守卫 + model/cached/AGY 计量 + P0/column 校验"
+# 50a CODEV_MAX_COPY_KB 默认 512000 与退化具体原因透传
+r=$(unset CODEV_MAX_COPY_KB; source "$LIB" 2>/dev/null; echo "$CODEV_MAX_COPY_KB")
+[ "$r" = 512000 ] && ok "CODEV_MAX_COPY_KB 默认 512000" || bad "CODEV_MAX_COPY_KB 默认错误" "$r"
+
+REPO50=$(mktemp -d -t codev50.XXXXXX)
+FB50=$(mktemp -d -t codev50bin.XXXXXX)
+( cd "$REPO50" && git init -q && git config user.email t@t && git config user.name t \
+  && head -c 200000 /dev/zero | tr '\0' 'x' > big50.txt && git add -A && git commit -qm i >/dev/null )
+printf '#!/bin/sh\necho "### A. 已查证\n- PASS"\n' > "$FB50/reasonix"
+chmod +x "$FB50/reasonix"
+r_deg=$( cd "$REPO50" && PATH="$FB50:$PATH" CODEV_MAX_COPY_KB=50 codev_bg_sandboxed reasonix reasonix --permission-mode read-only -p hi 2>&1 )
+case "$r_deg" in *"没有代码视野（工作区体积 "*"超闸门 50KB）"*) ok "超闸门退化附精确原因";; *) bad "超闸门退化未附精确原因" "$r_deg";; esac
+
+# 50b codev_augment_subshell_path 不改父 shell PATH 且在子 shell 增量补全 + 保留既有优先序；rc=127 打印提示
+OLD_P50="$PATH"
+codev_prepare_call check >/dev/null; printf 'line1\n' > "$CODEV_DIR/codev-err-check.txt"
+r_127=$(codev_report check 127 2>&1)
+case "$r_127" in *"命令或依赖未找到（exit=127"*) ok "exit=127 打印 PATH 排查提示";; *) bad "exit=127 未提示 PATH" "$r_127";; esac
+( cd "$REPO50" && PATH="/bin:/usr/bin:$PATH" CODEV_EXTRA_PATHS="$FB50" codev_bg_sandboxed reasonix env sh -c 'command -v reasonix' --permission-mode read-only -p hi >/dev/null 2>&1 )
+# 用独立函数测精确 PATH 行为
+EX50=$(mktemp -d -t codev50ex.XXXXXX)
+printf '#!/bin/sh\necho from_extra\n' > "$EX50/mytool50"
+printf '#!/bin/sh\necho from_primary\n' > "$FB50/mytool50"
+chmod +x "$EX50/mytool50" "$FB50/mytool50"
+r_path=$( ( PATH="$FB50:/usr/bin:/bin"; CODEV_EXTRA_PATHS="$EX50"; codev_augment_subshell_path; mytool50 ) )
+[ "$r_path" = "from_primary" ] && ok "子 shell PATH 补全保留用户前置优先级" || bad "子 shell PATH 覆盖前置优先级" "$r_path"
+r_path2=$( ( PATH="/usr/bin:/bin"; CODEV_EXTRA_PATHS="$EX50"; codev_augment_subshell_path; command -v mytool50 ) )
+[ "$r_path2" = "$EX50/mytool50" ] && ok "子 shell PATH 补全缺失目录" || bad "子 shell PATH 未补全缺失目录" "$r_path2"
+[ "$PATH" = "$OLD_P50" ] && ok "父 shell PATH 未被污染" || bad "父 shell PATH 被修改" "$PATH"
+rm -rf "$REPO50" "$FB50" "$EX50"
+
+# 50c codev_report 省略 $2/$3 使用默认 rc=0 与 codev-err-$agent.txt
+codev_prepare_call check >/dev/null
+printf '## 已查证\n- ok\n' > "$CODEV_DIR/codev-out-check.txt"
+r_om=$(CODEV_TOKENS_check=500 codev_report check 2>&1)
+case "$r_om" in *"✔ check 完成 exit=0"*"tokens 500"*) ok "codev_report 省略 rc/err 默认生效";; *) bad "codev_report 省略参数失败" "$r_om";; esac
+
+# 50d Free Tier retry-in 限流、OAuth 过期与 kimi provider.auth_error 分类
+codev_prepare_call gemini >/dev/null
+printf '%s\n' 'You have reached your Free Tier rate limit for gemini. Please retry in 23s.' > "$CODEV_DIR/codev-err-gemini.txt"
+r_ft=$(report gemini 1)
+case "$r_ft" in *"⛔ gemini 额度"*"Please retry in 23s"*) ok "Free Tier retry in 归 quota 并识别重试提示";; *) bad "Free Tier 分类错" "$r_ft";; esac
+( tail -n 1 "$CODEV_LEDGER" | grep -q '重置 23s' ) && ok "账本记入 重置 23s" || bad "账本漏 重置 23s" "$(tail -n 1 "$CODEV_LEDGER")"
+
+codev_prepare_call pi >/dev/null
+printf '%s\n' 'Error: OAuth refresh failed for deepseek: token expired, please re-authenticate' > "$CODEV_DIR/codev-err-pi.txt"
+r_oa=$(report pi 1)
+case "$r_oa" in *"⛔ pi 鉴权失败"*) ok "OAuth refresh failed 归 auth";; *) bad "OAuth 分类错" "$r_oa";; esac
+
+codev_prepare_call kimi >/dev/null
+printf '%s\n' 'Error: provider.auth_error - Upgrade your plan; account does not have access to model' > "$CODEV_DIR/codev-err-kimi.txt"
+r_ka=$(report kimi 1)
+case "$r_ka" in *"⛔ kimi 鉴权失败"*) ok "kimi provider.auth_error 归 auth";; *) bad "kimi auth_error 分类错" "$r_ka";; esac
+
+# 50e dsh 缺少 --json 必须被 codev_readonly_argv_check 拒绝
+ro_bad dsh dsh --profile headless --patch "$DP" -- PROMPT
+
+# 50f JSON / NDJSON model 与 cached_tokens 抽取及 codev_model_of / codev_metric
+codev_prepare_call codebuddy >/dev/null
+cat > "$CODEV_DIR/codev-out-codebuddy.txt" <<'CB50_JSON'
+[{"type":"assistant","message":{"model":"hy4flash-free"}},{"type":"result","subtype":"success","is_error":false,"result":"### A. 已查证\n- PASS","usage":{"input_tokens":100,"cache_read_input_tokens":40,"output_tokens":20},"total_cost_usd":0}]
+CB50_JSON
+r_cb50=$(unset CODEV_MODEL_codebuddy; report codebuddy 0)
+case "$r_cb50" in *"✔ codebuddy 完成"*"tokens 120"*"0.000 USD"*) ok "codebuddy 解包 tokens/0 cost";; *) bad "codebuddy 解包异常" "$r_cb50";; esac
+[ "$(codev_metric codebuddy model)" = "hy4flash-free" ] && ok "codev_metric model 抽取 hy4flash-free" || bad "codev_metric model 错" "$(codev_metric codebuddy model)"
+[ "$(codev_metric codebuddy cached_tokens)" = "40" ] && ok "codev_metric cached_tokens=40" || bad "cached_tokens 错" "$(codev_metric codebuddy cached_tokens)"
+[ "$(unset CODEV_MODEL_codebuddy; codev_model_of codebuddy)" = "hy4flash-free" ] && ok "codev_model_of 回填 metrics 模型" || bad "codev_model_of 回填错" "$(unset CODEV_MODEL_codebuddy; codev_model_of codebuddy)"
+[ "$(CODEV_MODEL_codebuddy=custom-cb codev_model_of codebuddy)" = "custom-cb" ] && ok "CODEV_MODEL 优先于 metrics" || bad "CODEV_MODEL 优先级错"
+
+codev_prepare_call dsh >/dev/null
+cat > "$CODEV_DIR/codev-out-dsh.txt" <<'DSH50_JSON'
+{"type":"session","sessionId":"s50","model":"deepseek-flash"}
+{"type":"status","phase":"step_end","turn":1,"step":1,"usage":{"inputTokens":200,"outputTokens":30,"cachedTokens":80}}
+{"type":"status","phase":"turn_end","turn":1,"reason":{"kind":"completed"}}
+{"type":"final","text":"### A. 已查证\n- PASS"}
+DSH50_JSON
+r_dsh50=$(unset CODEV_MODEL_dsh; report dsh 0)
+[ "$(codev_metric dsh model)" = "deepseek-flash" ] && ok "dsh NDJSON 抽取 model" || bad "dsh model 错" "$(codev_metric dsh model)"
+[ "$(codev_metric dsh cached_tokens)" = "80" ] && ok "dsh NDJSON 抽取 cachedTokens" || bad "dsh cached_tokens 错" "$(codev_metric dsh cached_tokens)"
+
+# 50g CODEV_AGY_CONV_<agent> 从 Antigravity transcript.jsonl 去重提取 tokens 与 model
+AGY50=$(mktemp -d -t agy50.XXXXXX)
+mkdir -p "$AGY50/conv-uuid-50/.system_generated/logs"
+cat > "$AGY50/conv-uuid-50/.system_generated/logs/transcript.jsonl" <<'AGY50_TX'
+{"type":"PLANNER_RESPONSE","step_index":0,"input_tokens":100,"cache_read_tokens":50,"output_tokens":10,"model":"gemini-3-pro"}
+{"type":"PLANNER_RESPONSE","step_index":0,"input_tokens":100,"cache_read_tokens":50,"output_tokens":25,"model":"gemini-3-pro"}
+{"type":"PLANNER_RESPONSE","step_index":1,"input_tokens":200,"cache_creation_tokens":30,"output_tokens":45,"model":"gemini-3-pro"}
+AGY50_TX
+codev_prepare_call check >/dev/null
+printf '## 已查证\n- PASS\n' > "$CODEV_DIR/codev-out-check.txt"
+r_agy50=$(unset CODEV_TOKENS_check CODEV_MODEL_check; CODEV_AGY_BRAIN_DIR="$AGY50" CODEV_AGY_CONV_check="conv-uuid-50" codev_report check 0 2>&1)
+case "$r_agy50" in *"tokens 450"*) ok "CODEV_AGY_CONV 抽取去重 tokens 450";; *) bad "CODEV_AGY_CONV tokens 错" "$r_agy50";; esac
+r_agym50=$(unset CODEV_MODEL_check; CODEV_AGY_BRAIN_DIR="$AGY50" CODEV_AGY_CONV_check="conv-uuid-50" codev_model_of check)
+[ "$r_agym50" = "gemini-3-pro" ] && ok "CODEV_AGY_CONV 回填 model" || bad "CODEV_AGY_CONV model 错" "$r_agym50"
+rm -rf "$AGY50"
+
+# 50h codev_finding_add 校验 severity(P0..P3) 与 column(A|B)，round_trend/stats 纳入 P0
+export CODEV_FINDINGS="$CODEV_DIR/f50.tsv"
+codev_finding_add ntms doc50 1 codex gpt-6 r1-01 P4 A 采纳 成立 独家 bad_sev 2>/dev/null && bad "非法 severity P4 未被拒" || ok "finding_add 拒收 P4"
+codev_finding_add ntms doc50 1 codex gpt-6 r1-02 P1 C 采纳 成立 独家 bad_col 2>/dev/null && bad "非法 column C 未被拒" || ok "finding_add 拒收 C 栏"
+codev_finding_add ntms doc50 1 codex gpt-6 r1-03 P0 A 采纳 成立 独家 p0_bug 2>/dev/null && ok "finding_add 放行 P0" || bad "finding_add 拒收 P0"
+codev_finding_add ntms doc50 2 codex gpt-6 r2-01 P2 B 驳回 不成立 共同 p2_item 2>/dev/null
+codev_finding_add ntms doc50 3 codex gpt-6 r3-01 P0 A 采纳 成立 独家 p0_reb 2>/dev/null
+r_st50=$(codev_stats ntms)
+case "$r_st50" in *"P1 2/2  独家成立 2"*) ok "codev_stats 计入 P0";; *) bad "codev_stats 漏计 P0" "$r_st50";; esac
+r_tr50=$(codev_round_trend ntms doc50)
+case "$r_tr50" in *"r1   发现   1 ｜ 声称 P1  1 ｜ 亲验成立 P1  1"*"检测到第 3 轮起 P1 反弹"*) ok "codev_round_trend 计入 P0 并检出 P0 反弹";; *) bad "codev_round_trend 漏计 P0" "$r_tr50";; esac
 
 chmod -R u+w "$CODEV_DIR" 2>/dev/null; rm -rf "$CODEV_DIR"   # 母本是 a-w 的，先恢复写权限
 echo; echo "pass=$pass fail=$fail"
