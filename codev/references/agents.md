@@ -37,28 +37,28 @@
 | `codev_bg_sandboxed <agent> <cmd…>` | 非原生只读 agent：`mktemp` 隔离沙盒（含 `umask 077`，收进子 shell 不外泄）+ **默认铺一份只读仓库副本 `./repo`**（见下）+ 捕 agent 退出码（非 rm）+ 无 timeout 自动跳过 + `codev_report`。与 `codev_bg_native` 均在任何提前返回前清空旧 stdout/stderr、删除旧 metrics，并把输出权限设为 0600；准备失败不启动 CLI。首参 agent 标签，其后是完整命令 argv。 |
 | `codev_repo_master` | 把工作区（tracked + 未忽略的 untracked，含未提交改动，不含 `.git`，过滤密钥文件）铺成**母本** `$CODEV_DIR/codev-master-repo.<签名>`（签名 = 仓库根 + HEAD + 脏文件内容，见 `codev_master_path`），**每个签名只做一次**，同会话改了代码再评自动换新母本；建成后 `chmod -R a-w`。带 `mkdir` 原子锁（并发 fan-out 时只有一个铺、其余等待复用）+ `.partial` 原子改名（中途被杀不会留下半个仓库被误当"已铺好"）+ 陈旧锁回收（`kill -0` 判持锁进程是否存活，确认已死才回收；mtime 兜底阈值 `-mmin +2` 因 find 按整分钟截断，实际是 **≥3 分钟**）。 |
 | `codev_repo_copy <sbox>` | 从母本给该 agent clone 一份**独立**副本到 `<sbox>/repo` 并 `chmod -R a-w`。用 `cp -c`（APFS clonefile 写时复制：秒级、几乎不占额外磁盘，但各 agent 互不影响），不支持时退回 `cp -R`。非 git 仓库 / 超体积闸门 / 失败时返回 1，调用方自动退回空目录模式。 |
-| `codev_bg_native <agent> <cmd…>` | 原生只读 agent（codex/gemini）：同上但**不建沙盒**、在当前 cwd（仓库根）跑。启动前经 `codev_readonly_argv_check` 核对只读参数（codex `exec` 须 `-s read-only`、gemini 须 `--approval-mode plan`，放行类参数一律拒绝），不合规 `⛔ 未启动`。 |
+| `codev_bg_native <agent> <cmd…>` | 原生只读 agent（codex/gemini）：同上但**不建沙盒**、在当前 cwd（仓库根）跑。启动前经 `codev_readonly_argv_check` 核对只读参数（codex `exec` 须 `-s read-only` + `-c 'approval_policy="never"'`、gemini 须 `--approval-mode plan`，放行类参数一律拒绝），不合规 `⛔ 未启动`。 |
 | `codev_readonly_argv_check <agent> <argv…>` | 两个调用入口共用的启动守卫，规则见文末「只读实测（2026-09-26；grok/kimi 2026-09-29）与启动守卫」。合规返回 0；不合规输出原因、返回 1。 |
-| `codev_report <agent> <rc> <errfile>` | 完成行，按 `codev_classify` 的七类翻牌：`✔ ok` / `⏭ timeout` / `⛔ quota`（额度/限流：429/402 与额度短语；**过载**：503/529、"overloaded"、"experiencing high demand"——过载词只对错误句式生效：stderr 错误行，或以 `API Error` / `ERROR:` / `Error:` 开头、整段只是"服务不可用"的短 stdout；讨论过载的正常短回复不误杀；附错误行原句含重置时间）/ `⛔ auth` / `⚠️ turns`（Max turns）/ `⚠️ empty`（exit 0 但零输出）/ `⚠️ error`。**两道守卫**：① `self`/`check`：没有本轮调用戳（发出前没 `codev_prepare_call self|check`，它清掉上一轮正文/err 并写戳，记账后戳被消费）→ 拒绝记账；`CODEV_TOKENS_<agent>` > 0 而正文与 err 文件都为空 → 判定漏落盘，不记账、返回 1，提示先 Write 正文（有报告）或把错误原句写进 err（以 529 等错误结束）再 report（09-11 至 09-25 六次有报告的 G2 被记成 empty 都是这一步漏了）；② 沙盒 agent 没有代码视野（副本没铺成：超闸门 / 非 git / 铺失败；或副本建成但 0 个文件）→ ✔ 后追加"没有代码视野（原因）"警告，账本备注记 `退化:无代码视野`（用户显式 `CODEV_SANDBOX_MODE=text` 不算退化；母本≠已扫描版本则根本不启动，见 `codev_bg_sandboxed`）。错误行抽取 `codev_err_lines <err> [agent]`：对 codex 只认行首不缩进的 `ERROR:`（ntms 归档里它的运行错误全是这个格式）与 `API Error` 行，其 stderr 里回显的源码、夹具一概不认；其它 agent 认 ERROR/错误 前缀行、`API Error` / `API Error:` / `[API Error: …]`、行首的 `{"error":…}` 单行 JSON、`4xx/5xx` 后接一个空格再接内容的状态行（`401 {…}`、`403 - …`、`429 (…)`；不认 `413:  const x` 这类行号回显）、`status: 4xx/5xx`、行尾的 `context canceled`、`Max turns (N) exceeded`。**不只看退出码**：qoderclicn 额度耗尽写在 stdout 且 exit 0、codex 用量上限在 1MB stderr 尾部、reasonix `context canceled` 都实测过被旧版判成 ✔/无提示。附用时（库计时）与 tokens（codex stderr / reasonix `--metrics`）。每次追加一行到跨会话账本。 |
-| `codev_classify <agent> <rc> <out> <err>` | 归类（见上）。误报防护：stdout 只在 <600 字节时才拿去匹配额度模式；短 stdout 若**本身是一句错误**（以 `API Error` / `[API Error` / `ERROR:` / `Error:` 开头，或整段只是"service/model is (currently) unavailable/overloaded"）才启用过载词，讨论过载的正常短回复不受影响；stdout 尚未产出评审结论标记而进程以 `rc≠0` 退出时（如 kimi/grok 先吐一句开场白再撞限流），优先按 stderr 错误行归类为 `quota`/`auth`/`turns`；超时（124/137）但零正文输出且 stderr 为持续过载/限流（如 gemini 10 次重试 503）归为 `quota`（备注 `超时前持续过载/限流`）。 |
-| `codev_tokens <agent>` | 能取到才输出 `tokens N`：优先 `CODEV_TOKENS_<agent>`（self/check 的来源，只认纯数字）；codex 取 stderr "tokens used"；其它取完整 metrics JSON 的顶层 prompt+completion，两项均须为非负整数，用 Python 整数相加。缺项、坏 JSON 或坏类型输出空串，不把缺项当零、不取嵌套 provider 冒充总量。 |
-| `codev_model_of <agent>` | 模型名：`CODEV_MODEL_<agent>` 环境变量 > codex stderr banner `model:` 行 > `unknown`。调用前 `export CODEV_MODEL_reasonix=deepseek-v4` 之类。 |
-| `codev_unwrap_result <agent>` | 接受带前导空白的 JSON 消息数组或单个 result 对象。先校验结构，按 0600 原子保存 metrics 和绑定正文 SHA-256 的 `codev-result-<agent>.json`，最后替换正文；保存失败保留原始 usage 供重试。重复 report 保留结构化失败，新调用清除旧状态，正文变化时不复用旧状态。`is_error=true`/`error*` 返回 10（max_turns）/11（其它错误）；解析器缺失、异常退出或结果保存失败返回 12，report 均不因 PASS 或 rc=0 放行；超时仍优先。空错误结果保留 subtype，不能处理的正文保留原文件；可解析时仍允许 `[P1]` 等普通文本。 |
-| `codev_cost <agent>` / `codev_session_summary` | 优先合法 `CODEV_COST_<agent>`（金额加三字母币种，如 `1.29 CNY`），否则解析完整 metrics JSON 顶层 cost/currency。Decimal 处理科学计数法，金额显示保留三位小数，原始精度仍在 metrics；本会话汇总调用用时/token/成本。 |
-| `codev_finding_add …` / `codev_stats [repo]` | 发现台账（`CODEV_FINDINGS`，默认 `~/.local/state/codev/findings.tsv`，13 列）；统计每个 agent/模型的 P1 亲验成立率、独家成立数。awk 用 `LC_ALL=C`：macOS 自带 awk 在 UTF-8 下 `"不成立"=="成立"` 判真。**轮次收口**：`12` 与 `r12` 都写成 `12`（其它拒收）；**agent 列只收小写标签**（`codex` / `self` / `check` / `pi`，字母开头、只含 a-z 0-9 _ -），模型名写第 5 列、"实跑/推演"写 desc/note——09-11 至 09-25 的记录里同一对象轮次写成 5..9 + r10..r14、agent 写成 "self claude-opus-5"，回放时同一主体被当成两个人。 |
+| `codev_report <agent> [rc] [errfile]` | 完成行，按 `codev_classify` 的七类翻牌：`✔ ok` / `⏭ timeout` / `⛔ quota`（额度/限流：429/`402:`/`status 402:`/`You’ve reached...`/`Free Tier rate limit`/`Please retry in ...` 与额度短语；**过载**：503/529、"overloaded"、"experiencing high demand"——过载词只对错误句式生效；附错误行原句含重置时间）/ `⛔ auth`（含 OAuth expired、`provider.auth_error`、`Upgrade your plan`、`MISSING_CREDENTIAL`）/ `⚠️ turns`（Max turns）/ `⚠️ empty`（exit 0 但零输出）/ `⚠️ error`（`rc=127` 附非交互 subshell `PATH` 排查提示）。缺省 `rc=0`、`errfile=$CODEV_DIR/codev-err-<agent>.txt`；未设 `CODEV_T0` 时自动回退 `$CODEV_DIR/<agent>-t0`。短输出检查：正文 `< 300B` 且仅有 1 行非空文本又无 `PASS`/`FAIL`/`LGTM`/`P0..P3`/`✔`/`结论`/`发现`/`#` 标记时，追加 `⚠️ 输出极短` 警告并记账本备注 `短输出待核`（不误当有效评审）。**两道守卫**：① `self`/`check` 须先 `codev_prepare_call` 写调用戳；`CODEV_TOKENS_<agent>` > 0 而正文与 err 都为空 → 拒绝记账；② 沙盒无代码视野 → ✔ 后追加由 `codev-master-fail-reason` 记录的原因并记 `退化:无代码视野`。`codev_err_lines <err> [agent]` 会先剥离 ANSI CSI 转义序列（如 `opencode` 彩色日志）再匹配：codex 只认行首 `ERROR:` 与 `API Error`；其它 agent 认 ERROR/错误 前缀行、`[API Error: …]`、`Attempt N failed:`、`{"error":…}`、`402:`/`status 402:`/`You’ve ... limit`/`Free Tier`/`Please retry in`、`OAuth refresh failed`/`provider.auth_error`、`4xx/5xx`、`context canceled`、`Max turns (N) exceeded`。附用时（库计时）与 tokens。每次追加一行到跨会话账本。 |
+| `codev_classify <agent> <rc> <out> <err>` | 归类（见上）。误报防护：stdout 只在 <600 字节时才拿去匹配额度模式（含 `You’ve` 弯引号）；短 stdout 若包含剥离 ANSI 后的错误首行/单行报错（`402:`、`status 402:`、`getaddrinfo` 等）或仅有 stderr 错误行，优先按错归类；stdout 尚未产出评审结论标记而进程以 `rc≠0` 退出时，优先按 stderr 错误行归类为 `quota`/`auth`/`turns`；超时（124/137）但零正文输出且 stderr 为持续过载/限流归为 `quota`（备注 `超时前持续过载/限流`）。 |
+| `codev_tokens <agent>` | 能取到才输出 `tokens N`：优先 `CODEV_TOKENS_<agent>`（self/check 的来源，只认纯数字）；codex 取 stderr "tokens used"；其它取完整 metrics JSON 的顶层 prompt+completion（非负整数相加），仍为空时若设了 `CODEV_AGY_CONV_<agent>` 则按 `step_index` 去重统计 Antigravity `transcript.jsonl` 用量。缺项、坏 JSON 或坏类型输出空串。 |
+| `codev_model_of <agent>` | 模型名：`CODEV_MODEL_<agent>` 环境变量 > `$CODEV_DIR/<agent>-model` > codex stderr banner `model:` 行 > metrics JSON `model` > `CODEV_AGY_CONV_<agent>` transcript 模型 > `unknown`（`codev_prepare_call` 会清理陈旧 `-t0`/`-model`）。 |
+| `codev_unwrap_result <agent>` | 接受带前导空白的 JSON 消息数组、单个 result 对象或 `dsh --json` NDJSON 事件流。先校验结构，按 0600 原子保存 metrics（含 `model` / `cached_tokens` 如有）和绑定正文 SHA-256 的 `codev-result-<agent>.json`，最后替换正文；保存失败保留原始 usage 供重试。重复 report 保留结构化失败，新调用清除旧状态，正文变化时不复用旧状态。`is_error=true`/`error*` 返回 10（max_turns）/11（其它错误）；解析器缺失、异常退出或结果保存失败返回 12，report 均不因 PASS 或 rc=0 放行；超时仍优先。空错误结果保留 subtype，不能处理的正文保留原文件；可解析时仍允许 `[P1]` 等普通文本。 |
+| `codev_cost <agent>` / `codev_session_summary` | 优先合法 `CODEV_COST_<agent>`（金额加三字母币种，如 `1.29 CNY`），否则解析完整 metrics JSON 顶层 cost/currency（自动静默忽略 `0.000 ?` 无币种零成本占位噪声，`0.000 USD` 等已知币种保留）。Decimal 处理科学计数法，金额显示保留三位小数，原始精度仍在 metrics；本会话汇总调用用时/token/成本。 |
+| `codev_finding_add …` / `codev_stats [repo]` | 发现台账（`CODEV_FINDINGS`，默认 `~/.local/state/codev/findings.tsv`，13 列）；按 `P0`+`P1` 统计每个 agent/模型的亲验成立率、独家成立数。`codev_finding_add` 当场校验 `severity`（`P0/P1/P2/P3`）、`column`（`A/B`）及三项中文判定列。awk 用 `LC_ALL=C`：macOS 自带 awk 在 UTF-8 下 `"不成立"=="成立"` 判真。**轮次收口**：`12` 与 `r12` 都写成 `12`（其它拒收）；**agent 列只收小写标签**。 |
 | `codev_prompt_gate` | 发出前按 agent 阈值检查会话目录下全部 `codev-prompt-*.txt`：reasonix ≤ 45KB、codebuddy ≤ 25KB、其它 ≤ 50KB，逐份打 ✔/✘，任一超标返回 1；没有提示词文件时提示并返回 1（用 find 枚举，zsh 下不会因 glob 无匹配中断调用方；符号链接按目标大小算，断链报 ✘）。 |
 | `codev_scan_triage [文件]` | secret 扫描 grep 输出的分诊（stdin 或文件）：按来源聚合（`path:行:内容` / `path:内容` / 无文件名的 `行:内容`，后者归"(未带文件名)"）。高置信规则**叠加**：① 形态——PRIVATE KEY、AKIA/ASIA、`ghp_`/`github_pat_`/`sk_live_`/`sk-`/`xox?-`/`npm_`/`AIza`/`glpat-` 前缀；② 旧规则——敏感键名后接 ≥ 20 位 token（属性链、全大写环境变量名除外）；③ 字面值——敏感键名被赋字面值（`=` / `:` / `:=`，`==` 不算，一行多语句逐个查）：引号串 ≥ 6 字符、`get("K", "默认值")` 与 `${VAR:-默认值}` 的默认值、配置类文件裸值、代码里不含空白/括号且带数字或符号的裸值；纯数字、版本号、键名末词为数量/时长/元数据（`max_tokens`、`token_ttl`、`tokenType`、`secret_name`…）不算。其余命中原文逐行完整打印。返回 3 有高置信 / 4 原文超过 200 行没列全（按命中处理）/ 0 只有命名相似（启发式，不等于干净）/ 1 读取错误。扫描时 grep 带 `-H`。 |
 | `codev_round_trend <repo> <doc>` | 该对象每一轮的 发现数 / 声称 P1 / 亲验成立 P1 / 参与 agent + 累计轮数，≥ 5 轮直接提示 synthesis.md §6 的上限，第 3 轮起出现 P1 反弹或 ≥ 4 轮仍有多条 P1 时给出震荡告警。`<doc>` 要与 `codev_finding_add` 的 doc 列、`codev_archive` 的 slug 一致。 |
 | `codev_opinion_add <repo> <doc> <round> <agent> <model> <role> <issue> <stance> <severity> <fix> <note>` / `codev_opinions [issue [repo [doc [round [task]]]]]` | 意见与判断记录（`CODEV_OPINIONS`，默认 `~/.local/state/codev/opinions.tsv`）：**默认单判断者场景免写（只写 `findings.tsv`），仅在显式启用双判断者投票时使用**。写入 11 个实参，第 13 列保存 `CODEV_TASK_ID`（或 `CODEV_DIR` 会话名）；`codev_tsv_append` 自动将非法 UTF-8 字节替换为 `U+FFFD` 防止损坏 TSV。计票只取各判断主体最后追加的记录；只有判断组成员缺席投票才记 `未返回`（勿把评审员未提及误记为 `判断 未返回`）。 |
 | `codev_commit_round <files> <round> <reviewers> <p1> <prev_p1> <summary> [trailer…]` | 回流 commit：首参是空格分隔的【具体文件】列表，**清单里有开头/结尾空白或连续两个空白即拒收**（那是某个变量没绑定展开成空串的痕迹；空 token 会被静默丢弃、只提交剩下的文件却报成功）。只 `git add` 这些文件（绝不 `-A`，传目录直接拒收——否则会把同目录下用户未提交的改动一起提交）。trailer 块 `Codev-Round` / `Codev-Reviewed-By` / `Codev-Verified-P1` + 透传 trailer。无改动则拒绝提交。 轮次先经 `codev_key_round` 归一，trailer 只写规范数字（`r3` / `03` 写成 `3`）。 |
 | `codev_prev_round_commit <file> <round>` | 找触及该文件且 `Codev-Round: <round-1>` 的最近 commit（轮次先经 `codev_key_round` 归一，`r5` / `09` 可用；历史 trailer 的 `r3` / `03` 也能匹配）。取上一轮回流改了什么用 `git diff "$PREV^" -- <文件>`——`git diff "$PREV"` 在回流已提交后恒为空。 |
-| `codev_archive <slug> <round>` | prompt/out/err/metrics/result 状态先复制到暂存目录，成功后原子发布到 `<主仓库根>/.superpowers/codev/<slug>/<rdir>/`（linked worktree 下自动落到共享 gitdir 对应的主仓库根，避免删 worktree 丢失历史）；支持规范数字轮次（`3`/`r3`/`03`）及受控阶段后缀（`r4-check` / `r4-post` / `challenge`）；多轮复用同一 `CODEV_DIR` 时自动过滤上一轮未重跑 agent 的残留文件，同轮幂等重复调用仍放行，不同内容拒绝覆盖已发布轮次。 |
+| `codev_archive <slug> <round>` | prompt/out/err/metrics/result 状态先复制到暂存目录，成功后原子发布到 `<主仓库根>/.superpowers/codev/<slug>/<rdir>/`（linked worktree 下自动落到共享 gitdir 对应的主仓库根，避免删 worktree 丢失历史）；基线状态写入 `<dest_dir>/.archive-state.json` 跨 `CODEV_DIR` 会话持久化；支持规范数字轮次（`3`/`r3`/`03`）及受控阶段后缀（`r4-check` / `r4-post` / `challenge`）；多轮复用或切换 `CODEV_DIR` 时自动过滤上一轮未重跑 agent 的残留文件，同轮幂等重复调用仍放行，不同内容拒绝覆盖已发布轮次。 |
 | `codev_ledger_append` / `codev_ledger_recent <agent>` | 跨会话账本 `CODEV_LEDGER`（默认 `~/.local/state/codev/ledger.tsv`；12 列：时间 会话 agent 模型 类别 rc 用时 提示词字节 输出字节 tokens 成本 备注，quota 的备注带重置时间；`codev_ledger_recent` 同时兼容升级前的旧 7 列布局 时间 agent 类别 rc 用时 提示词字节 输出字节）。`codev_probe` 用它给每个 agent 标"近期 3 次结果"——连续 `quota` 的别再推荐。 |
 | `codev_auth_codex` | codex 多信号鉴权（env 或 `~/.codex/auth.json`）→ `AUTH_OK`/`AUTH_FAILED`。**已被 `codev_probe` 调用**：codex 命中时其 OK 行附带该结论。 |
 | `codev_sbox_gc` | 清理残留：`codev-sbox.*` 超 **60 分钟且 `.codev-owner` 里的 pid 已死**（owner 活着不删，但**超 7 天不看 pid 一律删**——pid 会被复用；60 分钟只是老版本沙盒无标记时的兜底启发）、会话目录 `codev.*` 超 **24 小时且目录内 24 小时内无任何文件写入**（会话目录没有单一持有者 pid，按活动时间判活）。两类清理均按物理路径跳过本次会话及其父目录，兼容符号链接和尾斜杠；当前会话定位失败时跳过清理。**已被 `codev_probe` 调用**，Step 0 顺带清。 |
 | `codev_kimi_agent_file` | 写出 kimi 的只读档案 `$CODEV_DIR/codev-kimi-readonly.md`（frontmatter `tools: Read, Glob, Grep`，0600）并打印路径，给 `--agent-file` 用；守卫另由 `codev_kimi_agent_file_ok` 逐项核对档案里的 `tools`。 |
 | `codev_dsh_patch_file` | 写出 dsh headless 的只读覆写补丁 `$CODEV_DIR/codev-dsh-readonly.patch.yml`（0600：恢复已保存凭证 + 强制 `sandbox-policy: read-only` + `approval: never` + 禁用 `permission`/`tool-bash`/`tool-pwsh`/`tool-jobs`/`tool-web`）并打印路径，给 `--patch` 用；守卫由 `codev_dsh_patch_file_ok` 严禁 `!!js`/`insert:`/放行模式/重复覆盖。 |
-| `codev_probe` | Step 0 探测：先 `codev_sbox_gc` 回收残留沙盒，再列 OK/MISS agent（codex 附鉴权）+ `self`（本 agent 的 fresh-subagent，总是可用）+ timeout 状态。 |
+| `codev_probe` | Step 0 探测：先 `codev_sbox_gc` 回收残留沙盒，再列 OK/MISS agent（codex 附鉴权，最新一行 `quota` 且未到重置时间时附 `[冷却至 <target>]`）+ `self`（本 agent 的 fresh-subagent，总是可用）+ timeout 状态。 |
 
 要传环境变量给库函数：`codev_bg_native gemini env VAR=val gemini …`（`env` 作为命令的一部分传入）。
 超时由 `CODEV_TIMEOUT` 控制（默认 600s，范围 60..3000，非法值退回 600）：只兜底真正卡死的进程——**慢模型靠后台执行**
@@ -141,8 +141,8 @@ stderr 含有效正文（非鉴权/报错），也逐字呈现并标注"来源 s
 **必须在提示词里告诉 agent 副本存在**（prompts.md 的「工作副本」段落），否则它不知道能读 `./repo`，
 副本白铺。
 
-体积闸门：默认 `CODEV_MAX_COPY_KB=102400`（100MB，只统计将被拷的文件，`.gitignore` 排除的
-`node_modules`/构建产物天然不计入）；超了自动退回空目录模式并在 `▶` 行标出。
+体积闸门：默认 `CODEV_MAX_COPY_KB=512000`（500MB，只统计将被拷的文件，`.gitignore` 排除的
+`node_modules`/构建产物天然不计入；上限 1GB `1048576`）；超闸门或失败时写出具体原因，退回空目录模式并在 `▶` 行与翻牌备注标出。
 
 **副本里被主动剔除的两类东西**（都是实测出的真实逃逸通道，不是防御性冗余）：
 
@@ -246,7 +246,7 @@ fi
 - **咨询 / 头脑风暴 / 挑战 / 通用提问**（默认纯文本，便于逐字呈现）：
   ```bash
   CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"; cd "$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-  codev_bg_native codex codex exec "$(cat "$PROMPT")" -s read-only -c 'model_reasoning_effort="medium"'
+  codev_bg_native codex codex exec "$(cat "$PROMPT")" -s read-only -c 'approval_policy="never"' -c 'model_reasoning_effort="medium"'
   ```
   （`codex exec` 接受 `-C`/`-s`；因已 `cd` 进仓库根，`-C` 可省。）默认**不加 `--json`**——JSONL（推理
   轨迹/工具调用事件流）不适合"逐字呈现"；仅当明确要解析 token/事件时才加。若目录非受信 git 仓库报
@@ -345,7 +345,7 @@ fi
 | `timeout` | `⏭ 超时 rc=124/137，撞 CODEV_TIMEOUT`（137 = 进程 trap 了 TERM、由 `-k` 补 KILL） | 先确认已后台执行；改路径引用少内联、核实清单收窄到 3-8 条、`export CODEV_TIMEOUT=1200` 后重试一次 |
 | `quota` | `⛔ 额度/限流/过载` + 错误行原句（含 429/402 额度与 503/529 过载） | 本轮无效，**不呈现其输出**；额度类有重置时间就记下到点再试；过载类（gemini 503、self/check 的 `API Error 529 Overloaded`）隔几分钟重试**一次**，再失败就换别家补位或标"本轮无 X 样本"；账本会标记，下次默认不推荐 |
 | `auth` | `⛔ 鉴权失败` | 给对应登录命令，跳过 |
-| `turns` | `⚠️ turn 预算耗尽` | codebuddy 调 `--max-turns 64` + 收窄核实范围后重试一次 |
+| `turns` | `⚠️ turn 预算耗尽` | codebuddy 固定 `-m hy4flash-free` 并调至 `--max-turns 96` + 收窄核实范围后重试一次 |
 | `empty` | `⚠️ 空输出 exit 0` | 本轮无效，**不得当成"无问题"**；读 err 分诊，多为上游断流；重试一次或跳过。`self`/`check` 出现 empty 先想是不是**没先把 subagent 回复 Write 进 `codev-out-<agent>.txt`**——有 token 数的话库会直接拒绝记账 |
 | `error` | `⚠️ 非零退出` + 错误行 | reasonix `context canceled` → 缩提示词到 ≤45KB 重试一次；其余按错误行处理 |
 | `ok` 但附"stderr 含错误行" | `✔` + ⚠️ | 正文可能被截断（codex 出过：核对全做完、输出阶段撞额度）；呈现前确认有完整结论段 |
@@ -358,7 +358,7 @@ fi
 
 | agent | 只读保障级别 | 实测旗标 | 运行位置 |
 |---|---|---|---|
-| codex | **OS 沙盒**（shell 写入报 `Operation not permitted`，2026-09-26 实测） | `exec -s read-only`；`review` 子命令默认即 read-only 沙盒（实测同样三项全拒） | 真实仓库 `codev_bg_native` |
+| codex | **OS 沙盒**（shell 写入报 `Operation not permitted`，2026-09-26 实测） | `exec -s read-only -c 'approval_policy="never"'`；`review` 子命令默认即 read-only 沙盒（实测同样三项全拒） | 真实仓库 `codev_bg_native` |
 | check（G1 自查 subagent） | **弱**（同 self：提示词只读 + 双快照核对；它独占真仓库，归因无歧义） | Agent 工具 general-purpose | 真实仓库 |
 | self（本 agent 的 fresh-subagent，SKILL 通用机制 G） | **弱**（保障级别同 opencode；提示词只读 + 发出前后 `git status --porcelain` 与 `git diff HEAD \| codev_hash` 双快照核对） | Agent 工具 general-purpose，提示词写明禁止改文件 | 真实仓库（Agent 工具的 cwd）；能与外审并行是因为同期在真仓库里的只有沙盒级只读的 codex/gemini，快照差异可唯一归因到 self |
 | gemini | **CLI 策略强制**（无 OS 兜底：plan 模式不注册 shell、写文件只准写 `~/.gemini/.../plans/*.md`；0.60.0 实测。`--sandbox` 在交互登录下要求 `GEMINI_API_KEY`，用不了） | `--approval-mode plan` | 真实仓库 `codev_bg_native` |
@@ -387,7 +387,7 @@ fi
 
 | agent（版本） | skill 写法 | 仓库内写文件 | 仓库内 shell | 仓库外 shell |
 |---|---|---|---|---|
-| codex 0.156.1 | `exec -s read-only` / `review` | 拒 | 拒（OS） | 拒（OS） |
+| codex 0.156.1 | `exec -s read-only -c 'approval_policy="never"'` / `review` | 拒 | 拒（OS） | 拒（OS） |
 | gemini 0.60.0 | `--approval-mode plan` | 拒（策略） | shell 未注册 | shell 未注册 |
 | reasonix v1.38.12 | `--permission-mode read-only` | 拒 | 拒 | 拒 |
 | reasonix（旧写法，不带） | 默认 `workspace-write` | **写成** | **写成** | 拒（OS） |
@@ -406,12 +406,12 @@ fi
 | dsh（正向对照） | `env DSH_PERMISSION_MODE=danger-full-access dsh --profile headless --patch <auth-only>` | **写成** | **写成** | **写成** |
 
 **启动守卫 `codev_readonly_argv_check <agent> <argv…>`**：`codev_bg_native` / `codev_bg_sandboxed` 启动 CLI 前调用，
-不合规打 `⛔ <agent> 未启动：只读参数不合规——<原因>`、不记账、不启动。规则：codex `exec` 须 `-s read-only`（`review` 放行）；
+不合规打 `⛔ <agent> 未启动：只读参数不合规——<原因>`、不记账、不启动。规则：codex `exec` 须 `-s read-only` 与 `-c 'approval_policy="never"'`（拒绝非 `never` 的 `-a`/`--ask-for-approval`/`approval_policy`，`review` 放行）；
 gemini 须 `--approval-mode plan`；reasonix 须 `--permission-mode read-only`；opencode 须 `--agent plan`；pi 须 `--tools` 且只含
 `read,grep,find,ls`；codebuddy / qoderclicn 须 `--tools` 且只含 `Read,Glob,Grep`（`""` 可）；grok 须 `--tools` 且只含
 `read_file,list_dir,grep`（空值拒绝、`=` 形式可、重复出现拒绝）、再加 `--disallowed-tools search_tool,use_tool`，拒绝 `--agent/--agents`
 与 `--cwd`/`--worktree*`/`--restore-code`/`--resume`/`--continue`/`--fork-session`；kimi 须恰好一个绝对路径的 `--agent-file`，档案 `tools`
-单行完整且只含 `Read,Glob,Grep`（多行 YAML 值一律拒），拒绝 `--agent`、`--add-dir`、续会话参数；dsh 允许可选前置 `env DSH_PERMISSION_MODE=read-only`（拒绝其它 `DSH_PERMISSION_MODE`），在 `--` 处停止旗标扫描，拒绝 `plugin`/`--from-default-profile`/`--session-id`/`--dump-config*`，须恰好 `--profile headless`（或首参 `headless`）及一个通过 `codev_dsh_patch_file_ok` 校验的绝对路径 `--patch`（严禁 `!!`、`insert:`、放行模式与重复受保护 ID）。任何 agent 出现 `--yolo`、`-y`、
+单行完整且只含 `Read,Glob,Grep`（多行 YAML 值一律拒），拒绝 `--agent`、`--add-dir`、续会话参数；dsh 允许可选前置 `env DSH_PERMISSION_MODE=read-only`（拒绝其它 `DSH_PERMISSION_MODE`），在 `--` 处停止旗标扫描，拒绝 `plugin`/`--from-default-profile`/`--session-id`/`--dump-config*`，须恰好 `--profile headless`（或首参 `headless`）、必带 `--json` 及一个通过 `codev_dsh_patch_file_ok` 校验的绝对路径 `--patch`（严禁 `!!`、`insert:`、放行模式与重复受保护 ID）。任何 agent 出现 `--yolo`、`-y`、
 `--dangerously-*`、`--full-auto`、`--auto`、`--always-approve`、`--permission-mode auto|dontAsk`、`--approval-mode yolo|auto_edit`、`--permission-mode danger-full-access|workspace-write|
 bypassPermissions|acceptEdits`、`-s/--sandbox workspace-write|danger-full-access` 一律拒绝。按整个 argv 元素精确匹配，
 提示词正文里出现这些字样不误判；未登记的 agent 标签不校验。**CLI 升级后重跑 `tests/readonly-probe.sh`**，结果变了就同步本表与守卫。

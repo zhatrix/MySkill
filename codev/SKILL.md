@@ -28,7 +28,7 @@ allowed-tools:
 **铁律**
 - Claude 是**唯一改文件的人**。外部 agent 一律**只读**运行，只输出方案 / 评审 / 质疑，
   绝不让它们改仓库文件。**只读靠分级保障**：
-  - **原生只读的两个**（codex `exec -s read-only` / `review`：OS 沙盒；gemini `--approval-mode plan`：CLI 策略强制，无 OS 兜底）
+  - **原生只读的两个**（codex `exec -s read-only -c 'approval_policy="never"'` / `review`：OS 沙盒；gemini `--approval-mode plan`：CLI 策略强制，无 OS 兜底）
     → `codev_bg_native`，在**真实仓库根**跑，自己读文件、跑 `git diff`。
   - **两个调用入口启动前都会核对只读参数**（`codev_readonly_argv_check`，按 2026-09-26 各家实测定规则，见 `agents.md`
     「只读实测」）：缺必备参数或带 `--yolo` / `-y` / `--dangerously-*` / `--auto` 等放行参数，打 `⛔ 未启动` 不记账。
@@ -184,13 +184,13 @@ codev_probe        # 列出 OK/MISS 的 agent（codex 附鉴权 AUTH_OK/AUTH_FAI
 在任何要并行调用外部 agent 的节点，先用 AskUserQuestion 让用户确认**两件事**：
 
 **A1. 调用哪些 agent**（给推荐组合；**先看 Step 0 账本的近期结果与 `codex` 余量，再套下面的分层默认**）：
-- review / 文档评审**第 1 轮（重型 spec / 架构设计 / `M,L` 复杂计划，且 `codex` 余量充足）**：默认推荐 `codex`（主力，真仓库，贡献 25.5% 独家成立 P1、中位 204s；首轮介入直接拦截深层并发/事务/锁序 P1，避免 R2 推翻返工）+ `codebuddy`（`hy4flash-free` 免费 0 USD、沙盒副本、`--effort minimal`、提示词 ≤25KB，低成本补列名/签名/路径交叉核对；调用前先 Read `references/agents-extra.md`，备选 `qoderclicn`）。
-- review / 文档评审**第 1 轮（`S` 小型计划 / 局部小改动，或 `codex` 窗口余量低 ≤20%）**：先推零成本 `codebuddy`（或 `qoderclicn`）做首轮外部过滤，把稀缺 `codex` 额度留给第 2 轮收口验签。
-- review / 文档评审**第 N ≥ 2 轮**默认推荐：**仅 `codex` 单外部评审**（配合按改动体量分层的 G1，见机制 G）。`codebuddy` / `reasonix` 第 2 轮起自动剔除，只在用户显式点名、`--keep-all-agents` 或 `codex` 限流需换家补位时保留。
-- `reasonix`（DeepSeek 按量计费，单次中位 5.3M tokens / ~2 CNY，56 次 113.76 CNY 仅占全场 1.6% 独家成立 P1、48/54 轮零独家 P1）：**移出常规 review 首轮默认推荐**，仅用于 `brainstorm` 异构方案发散、用户点名，或 `codex` 与 `codebuddy`/`qoderclicn` 均冷却时的外部兜底。
-- brainstorm / challenge 默认推荐：`codex` + `reasonix`（`challenge` 也可配免费 `codebuddy` 或 `qoderclicn`）。
-- consult 默认推荐：用户指定的那个；未指定则给 `codex` + 1 个可用备选（优先免费 `codebuddy`）。
-- **其余低频 / 备选池**（`pi` / `gemini` / `grok` / `kimi` / `opencode` / `dsh`）：`dsh`（DeepSeek Harness，默认 `deepseek-flash`、`≤50KB`、只读补丁 + `--json` 精确计 token）可作为低开销异构外部评审；其余五家易撞免费/5h 配额、503 过载或慢速，默认不进推荐组合；**凡调用 `codebuddy` 或以上六家备选 CLI，必须先 Read `references/agents-extra.md` 取精确只读命令**。
+- review / 文档评审**第 1 轮（重型 spec / 架构设计 / `M,L` 复杂计划，且 `codex` 余量充足）**：默认推荐 `codex`（主力，真仓库，贡献核心独家 P0/P1、中位 113s）+ `dsh`（`deepseek-flash`、`14/14` 成功、48/48 P1 亲验成立、`≤50KB`、必须 `--json`）或免费 `codebuddy`（显式 `-m hy4flash-free` 0 USD、83/84 成功 0 超时、`--effort minimal`、`--max-turns 24/96`、提示词 `≤25KB`；调用前先 Read `references/agents-extra.md`）。
+- review / 文档评审**第 1 轮（`S` 小型计划 / 局部小改动，或 `codex` 窗口余量低 ≤20%）**：先推 `codebuddy`（`-m hy4flash-free`）与 `dsh`（`deepseek-flash`）做首轮外部过滤与交叉验证，把稀缺 `codex` 额度留给第 2 轮收口验签。
+- review / 文档评审**第 N ≥ 2 轮**默认推荐：**仅 `codex` 单外部评审**（配合按改动体量分层的 G1，见机制 G）。`codebuddy` / `dsh` / `reasonix` 第 2 轮起自动剔除，只在用户显式点名、`--keep-all-agents` 或 `codex` 限流需换家补位时保留（换家优先 `dsh` + `codebuddy`）。
+- `reasonix`（DeepSeek 按量计费，单次中位 ~2.5 CNY，累计 140.55 CNY / 77 独家 P0/P1）：仅用于 `brainstorm` 异构方案发散、用户点名，或 `codex`/`dsh`/`codebuddy` 均不可用时的外部兜底。
+- brainstorm / challenge 默认推荐：`codex` + `dsh`（或 `reasonix` / `codebuddy`）。
+- consult 默认推荐：用户指定的那个；未指定则给 `codex` + 1 个可用备选（优先 `dsh` 或免费 `codebuddy`）。
+- **其余低频备选池**（`qoderclicn` / `pi` / `gemini` / `grok` / `kimi` / `opencode`）：近期高发配额重置、OAuth 过期、`provider.auth_error` 或 503/超时，默认不进推荐组合；**凡调用 `codebuddy` 或以上备选 CLI，必须先 Read `references/agents-extra.md` 取精确只读命令**。
 选项里明确写出"将调用 N 个外部 agent（消耗各自额度）"，账本里近期失败的 agent 在选项描述里注明类别与时间。
 只列 Step 0 中 `OK` 的**外部** agent。**G2 `self` 默认关闭且与同轮 G1 `check` 严格互斥**：当轮已跑 G1 `check` 时，即便 `codex` 限流也只换 `codebuddy` 等异构外部补位，**严禁叠跑同模型 G2 `self`**；仅在全部外部 CLI 均不可用且当轮未跑 G1 `check`（或用户显式传 `--agents ...,self`）时才启用 `self`（见通用机制 G）。
 **用户已用 `--agents` 或在对话里点名 → 不弹问，直接用。**
@@ -295,8 +295,7 @@ codev_bg_sandboxed reasonix reasonix run "$(cat "$PROMPT")" --effort high --perm
 - **开放式"逐条核对"必超时**（codex / qoderclicn / reasonix 都实测过 600s 双杀）：核实型提示词一律
   **点名 3-8 个最关键论断**（文件/函数/表名）让它核实，其余凭文本判断；这条对所有 agent 通用，不只 codebuddy；
 - **reasonix 加 `--metrics "$CODEV_DIR/codev-metrics-reasonix.json"`**（实测可用），E 呈现时才有 token/成本；
-- **模型名进账本**：每个后台调用里 `export CODEV_MODEL_<agent>=<模型>`（值取自你传的 `-m/--model`，或该 CLI 的
-  默认模型；codex 不用设，库从 stderr banner 取）。没设就记 `unknown`，commit trailer 与统计都会失真；
+- **模型名进账本**：每个后台调用里 `export CODEV_MODEL_<agent>=<模型>`（或写入 `$CODEV_DIR/<agent>-model` 作为跨 subshell 回退，值取自 `-m/--model` 或该 CLI 的默认模型；codex/metrics/AGY transcript 也可自动回填，显式 env 最优先）。没设且不可回填才记 `unknown`；
 - **无 timeout 时**：`codev_bg_*` 会自动跳过该 agent（后台裸跑=永久挂起）并清空其旧输出文件；确要它参与就改前台串行或装 coreutils；
 - **只读隔离**：codex/gemini 用 `codev_bg_native`（沙盒级只读，在真实仓库根跑，可并行）；
   reasonix/qoderclicn/opencode/codebuddy/pi/grok/kimi/dsh 用 `codev_bg_sandboxed`（隔离沙盒 + `./repo` 只读副本，
@@ -352,8 +351,7 @@ reasonix ≈ 12 分钟、pi ≈ 13 分钟、self/check ≈ 13 分钟（G1/G2 是
 - **分工模式**：按**关注面拼合**各 agent 结论（不做一致性矩阵，因无重叠），某块只有一个模型看过要
   标注"置信有限、无交叉验证"；
 - **先给每条发现编号** `r<轮次>-<agent>-<两位序号>`（如 `r2-codex-03`），矩阵、裁决、回归核对、已驳回清单全部引用编号
-  （synthesis.md 0.4）；综合完成后逐条 `codev_finding_add` 记入发现台账（doc 列 = 归档 slug、轮次 = 数字、agent = 小写标签，
-  三处写错库会当场拒收）。**默认单判断者模式只记 `findings.tsv`，不调用 `codev_opinion_add`**；仅在用户显式启用**双判断者模式**
+  （synthesis.md 0.4）；综合完成后逐条 `codev_finding_add` 记入发现台账（doc 列 = 归档 slug、轮次 = 数字、agent = 小写标签、severity = `P0/P1/P2/P3`、column = `A/B`，写错库会当场拒收）。**默认单判断者模式只记 `findings.tsv`，不调用 `codev_opinion_add`**；仅在用户显式启用**双判断者模式**
   （如 Claude + Codex 对去重问题做第二阶段独立投票）时，才对同一编号用 `codev_opinion_add` 记各方提出与判断立场，并用 `codev_opinions` 核对一致修法；
 - **P1 采纳前必须 Claude 亲验前提**（synthesis.md 0.6，**不分 A/B 栏**）：agent 标"已查证"的也翻过车
   （枚举存在≠路径可达、"同构"未看触发时序、grep 失败被说成"不存在"）；agent 之间矛盾**以代码为准**；
@@ -381,7 +379,7 @@ reasonix ≈ 12 分钟、pi ≈ 13 分钟、self/check ≈ 13 分钟（G1/G2 是
 **G2. 自评（默认关闭；与同轮 G1 `check` 严格互斥，仅作无外部兜底或显式点名）**：
 历史归档实测同轮双跑 `G1 check + G2 self` 消耗超 3,026 万主账号 tokens，且两者底层同属同一宿主模型、盲区同构（G2 仅占 8.2% 独家 P1）。
 因此强制执行**同轮 `check` / `self` 互斥铁律**：
-① **凡当轮已运行过 G1 `check`，严禁因 `codex` 撞 `quota`/`auth` 再起同模型 G2 `self`**——外部主力缺席时一律换可用异构外部 CLI（优先免费 `codebuddy` 或 `qoderclicn`）补位；若全部外部 CLI 均失效，则直接基于本轮 G1 `check` + 编排器核验给出单方受限结论（synthesis.md §0），不重复跑第二遍同模型 subagent；
+① **凡当轮已运行过 G1 `check`，严禁因 `codex` 撞 `quota`/`auth` 再起同模型 G2 `self`**——外部主力缺席时一律换可用异构外部 CLI（优先 `dsh` 或免费 `codebuddy`）补位；若全部外部 CLI 均失效，则直接基于本轮 G1 `check` + 编排器核验给出单方受限结论（synthesis.md §0），不重复跑第二遍同模型 subagent；
 ② **仅在当轮未运行 G1 `check`（如第 N ≥ 2 轮小改动跳过了 G1，或 brainstorm/consult）且全部外部 CLI 均不可用**时，启用 G2 `self` 兜底；
 ③ 用户显式点名 `--agents ...,self` 或明确要求产出「Claude vs 外部」一致率对比时按指示启用。
 启用时：把发给**沙盒 agent 的那份模板提示词**去掉「工作副本」段、前置只读声明，写入 `$CODEV_DIR/codev-prompt-self.txt`，交给 fresh subagent（标签 `self`），做前后双快照核对，收尾走同一套翻牌与账本：
@@ -398,6 +396,7 @@ printf '%s' '<当前 Claude 模型 id>' > "$CODEV_DIR/self-model"; date +%s > "$
 #     $CODEV_DIR/codev-err-self.txt——Agent 工具若把这句错误当"最终回复"交回来，也照这条写进 err，不要写进正文。
 # 然后在【新的】Bash 调用里：
 CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
+# 未显式导出 CODEV_MODEL_self / CODEV_T0 时，codev_model_of 与 codev_report 会自动回退读取 $CODEV_DIR/self-model 与 self-t0（显式 env 仍优先）
 export CODEV_MODEL_self=$(cat "$CODEV_DIR/self-model"); CODEV_T0=$(cat "$CODEV_DIR/self-t0")
 # 【必填】子 agent 没有 CLI、拿不到 metrics 文件，用量只有编排器手里有：把 Agent 工具完成通知里的
 # <usage><subagent_tokens> 数字原样填进来。不填就记 0——G1/G2 曾是全场最大的一笔支出却在账本上隐形
@@ -589,7 +588,7 @@ err 文件，token 照填（失败前已消耗），翻牌为 `⛔ 过载`、账
    `--round ≥ 2` 附「回归核对」段（上一轮发现编号清单：已采纳的逐条判 已修 / 未修 / 修出新问题；**已驳回的列出驳回依据，
    要求除非有新证据否则不要重提**）+ **必带**内联 `git diff "$PREV^" -- "$DOC"`（≤15KB 直接放；超了放 `--stat` + 改动章节；
    diff 不是文档全文，路径引用规则不适用——副本无 `.git`，agent 自己跑不出两版差异）。
-   codex 用 `codex exec`（不是 `review`——没有 diff 可评），`-c 'model_reasoning_effort="medium"'`；
+   codex 用 `codex exec`（不是 `review`——没有 diff 可评），`-s read-only -c 'approval_policy="never"' -c 'model_reasoning_effort="medium"'`；
    复杂文档 `export CODEV_TIMEOUT=1200`。
 4. secret 扫描：提示词文件（通用机制 B）+ **文档正文**（内联/路径引用都要，agent 会读它）：
    `grep -HainE '(api[_-]?key|secret|password|passwd|token|credential|-----BEGIN [A-Z ]*PRIVATE KEY-----|A(KIA|SIA)[0-9A-Z]{16})' "$DOC"; case $? in 0) echo "SCAN: 命中";; 1) echo "SCAN: 干净";; *) echo "SCAN: 出错，按命中处理";; esac`

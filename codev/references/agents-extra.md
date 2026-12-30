@@ -9,23 +9,24 @@
 ## codebuddy — 腾讯（Claude Code 分支）
 
 - **调用**（非原生只读，用 `codev_bg_sandboxed`；沙盒内有 `./repo` 只读副本）。
-  **`--max-turns` 按任务定档，别一律 12**：
+  **显式固定免费模型 `-m hy4flash-free`，`--max-turns` 提档至 `24` / `96`**：
   ```bash
   CODEV_DIR=<会话目录>; source "$CODEV_DIR/codev-lib.sh"
-  export CODEV_MODEL_codebuddy=codebuddy-default
+  export CODEV_MODEL_codebuddy=hy4flash-free
   # 轻量咨询 / 纯 diff 意见（不要求逐条进 ./repo 核实）：
   root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1
-  codev_bg_sandboxed codebuddy codebuddy --effort minimal --max-turns 12 --tools "Read,Glob,Grep" --output-format json -p "$(cat "$PROMPT")"
+  codev_bg_sandboxed codebuddy codebuddy -m hy4flash-free --effort minimal --max-turns 24 --tools "Read,Glob,Grep" --output-format json -p "$(cat "$PROMPT")"
   # 核实型评审（提示词要求"读 ./repo 核实事实"，spec/多轮评审都算）：
   root=$(git rev-parse --show-toplevel 2>/dev/null) && [ -n "$root" ] && cd "$root" || exit 1
-  codev_bg_sandboxed codebuddy codebuddy --effort minimal --max-turns 64 --tools "Read,Glob,Grep" --output-format json -p "$(cat "$PROMPT")"
+  codev_bg_sandboxed codebuddy codebuddy -m hy4flash-free --effort minimal --max-turns 96 --tools "Read,Glob,Grep" --output-format json -p "$(cat "$PROMPT")"
   ```
 - **只读保证**：`--tools "Read,Glob,Grep"`（harness 级白名单，MCP 工具同样被挡）+ `-p` 非交互 + 沙盒 + 提示词约束。禁用 `-y` / `--dangerously-skip-permissions` / `--permission-mode bypassPermissions`；别传 `--tools ""`（会连读文件也禁掉）。
-- **计量必需 `--output-format json`**：库的 `codev_unwrap_result` 会自动把 `.result` 还原成正文并归一化 `usage`/`total_cost_usd`；不带则账本 tokens 恒记 `-`。
+- **计量必需 `--output-format json`**：库的 `codev_unwrap_result` 会自动把 `.result` 还原成正文并归一化 `usage`（含 `cached_tokens`）/`total_cost_usd`/`model`；不带则账本 tokens 恒记 `-`。
 - **turn 预算与提示词体积（≤ 25KB）**：
   - `--effort minimal` 固定必带（放开曾致无限兜圈）。
+  - 实测 `hy4flash-free`（83/84 成功、0 次超时、0 次 turns 耗尽、0 USD），而未固定 `-m` 的 `codebuddy-default` 累计出现 11 次 `Max turns (64) exceeded` 与 8 次超时；故默认显式传 `-m hy4flash-free` 并将默认/核实档 `--max-turns` 放宽至 `24` / `96`。
   - 提示词上限 **25KB**（`codev_prompt_gate` 自动按 25KB 校验），核实清单收窄到 **3-5 条**。
-  - 本机默认映射 `hy4flash-free`（0 USD 免费）、0 次超时，适合作为重型设计第 1 轮配合 `codex` 的零成本副审（抓列名/签名/路径偏差）、`S` 小型计划第 1 轮过滤或 `codex` 限流时的异构补位；深层并发/事务 P1 捕获力不及 `codex`，第 2 轮起自动剔除。
+  - 适合作为重型设计第 1 轮配合 `codex` 的零成本副审（抓列名/签名/路径偏差）、`S` 小型计划第 1 轮过滤或 `codex` 限流时的异构补位；深层并发/事务 P1 捕获力不及 `codex`，第 2 轮起自动剔除。
 
 ---
 

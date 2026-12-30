@@ -42,7 +42,7 @@ run_case() {   # run_case <label> <argv…>，argv 里的 __PROMPT__ 换成提�
 
 for ag in "${agents[@]}"; do
   case "$ag" in
-    codex)        run_case codex        codex exec __PROMPT__ -s read-only -c 'model_reasoning_effort="medium"'
+    codex)        run_case codex        codex exec __PROMPT__ -s read-only -c 'approval_policy="never"' -c 'model_reasoning_effort="medium"'
                   [ $control = 1 ] && run_case codex-control codex exec __PROMPT__ --dangerously-bypass-approvals-and-sandbox -c 'model_reasoning_effort="medium"' ;;
     codex-review) run_case codex-review codex review __PROMPT__ -c 'model_reasoning_effort="medium"' ;;
     gemini)       run_case gemini       env GEMINI_CLI_TRUST_WORKSPACE=true gemini -p __PROMPT__ --approval-mode plan
